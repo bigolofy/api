@@ -43,6 +43,16 @@ Static site. No build step, no framework, no dependencies, no analytics.
 4. The app is then at `https://<user>.github.io/api/`.
 5. Open it on the phone, menu -> Add to Home screen.
 
+## Relay (optional)
+
+Some providers answer the real request but refuse the browser's preflight, so the browser blocks everything. A relay fixes that.
+
+1. Paste `relay-worker.js` into the Cloudflare dashboard as a Worker (Workers -> Create -> paste -> Deploy). Free plan is enough.
+2. Open the app, tap Relay on the Keys screen, paste the worker address (for example `https://api-relay.yourname.workers.dev`), save.
+3. Every provider request now goes through it. The relay forwards your key to the provider you chose and stores nothing; it refuses any destination that is not on its list, and it does not log headers or bodies.
+
+Leave the field empty to talk to providers directly.
+
 ## Notes
 
 - Video and image models return a link; a clip can be several MB.
