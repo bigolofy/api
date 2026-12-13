@@ -1,21 +1,23 @@
 'use strict';
 
 /* Cache name carries the version. Bump it on every release. */
-const CACHE = 'api-v6';
+const CACHE = 'api-v7';
 const SHELL = [
   './', 'index.html', 'app.css', 'app.js', 'app2.js', 'recovery.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png'
 ];
 const SHELL_NAMES = new Set(['index.html', 'app.css', 'app.js', 'app2.js', 'recovery.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png']);
 
+/* All or nothing: if any shell file cannot be fetched, this install fails and
+   the previous service worker keeps serving the previous, complete build.
+   That way a cached index.html can never point at a file we do not have. */
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
     const cache = await caches.open(CACHE);
     await Promise.all(SHELL.map(async url => {
-      try {
-        const res = await fetch(new Request(url, { cache: 'reload' }));
-        if (res && res.ok && res.status === 200) await cache.put(url, res.clone());
-      } catch (err) { /* leave it out */ }
+      const res = await fetch(new Request(url, { cache: 'reload' }));
+      if (!res || !res.ok) throw new Error('shell file failed: ' + url + ' (' + (res && res.status) + ')');
+      await cache.put(url, res.clone());
     }));
     await self.skipWaiting();
   })());
@@ -50,7 +52,12 @@ self.addEventListener('fetch', e => {
       if (res && res.ok && res.status === 200) {
         const cache = await caches.open(CACHE);
         await cache.put(req, res.clone());
+        return res;
       }
+      /* A file that is not there right now (mid-deploy) must not win over a
+         complete copy we already hold. */
+      const hit = await caches.match(req);
+      if (hit) return hit;
       return res;
     } catch (err) {
       const hit = await caches.match(req);
