@@ -238,6 +238,7 @@ const I18N = {
     'chat.stopped': '(توقف)',
     'chat.noText': 'المزوّد سالا بلا ما يصيفط شي نص. غالبا الموديل ماشي متاح لهاد المفتاح، ولا المزوّد باغي شكل طلب آخر.',
     'chat.failedTitle': 'ما وصلناش للموديل.',
+    'chat.refusedTitle': 'المزوّد رفض الطلب.',
     'chat.nothingResent': 'ما تعاود صيفط حتى شي حاجة بوحدها.',
     'chat.relayHint': 'هاد المزوّد كيرفض الطلبات اللي كتجي من المتصفح مباشرة. الريلاي كيحلها.',
     'chat.relayBtn': 'خدم الريلاي',
@@ -447,6 +448,7 @@ const I18N = {
     'chat.stopped': '(stopped)',
     'chat.noText': 'The provider finished without sending any text. That usually means the model id is not available to this key, or the provider wants a different request shape.',
     'chat.failedTitle': 'Could not reach the model.',
+    'chat.refusedTitle': 'The provider refused the request.',
     'chat.nothingResent': 'Nothing was resent automatically.',
     'chat.relayHint': 'This provider refuses calls straight from a browser. A relay fixes it, and takes one line to set up.',
     'chat.relayBtn': 'Use the relay',
@@ -1030,6 +1032,13 @@ function errorFrom(body, status, fallback) {
   return fallback || ('HTTP ' + status);
 }
 
+function statusError(body, status) {
+  const err = new Error(errorFrom(body, status));
+  err.status = status;
+  err.refused = true;
+  return err;
+}
+
 async function jfetch(url, opts, base, cfg) {
   const res = await apiFetch(url, opts, base, cfg);
   const body = await readJson(res);
@@ -1284,10 +1293,14 @@ async function loadModels(key, quiet) {
 function buildOpenAIContent(m) {
   const atts = m.atts || [];
   const imgs = atts.filter(a => a.kind === 'image');
-  if (!imgs.length) return m.text || '';
+  const auds = atts.filter(a => a.kind === 'audio' && a.b64);
+  if (!imgs.length && !auds.length) return m.text || '';
   const parts = [];
   if (m.text) parts.push({ type: 'text', text: m.text });
   imgs.forEach(a => parts.push({ type: 'image_url', image_url: { url: a.dataUrl } }));
+  /* A model that cannot read audio answers with its own error, and that error
+     is shown in the chat. Nothing is dropped on our side. */
+  auds.forEach(a => parts.push({ type: 'input_audio', input_audio: { data: a.b64, format: 'wav' } }));
   return parts;
 }
 
@@ -1329,7 +1342,7 @@ async function chatOpenAI(key, model, msgs, onDelta, signal) {
     body: JSON.stringify(body),
     signal
   }, base, { signal });
-  if (!res.ok) throw new Error(errorFrom(await readJson(res).catch(() => null), res.status));
+  if (!res.ok) throw statusError(await readJson(res).catch(() => null), res.status);
   await sseStream(res, ev => { const txt = openaiDelta(ev); if (txt) onDelta(txt); }, { signal });
 }
 
@@ -1342,7 +1355,7 @@ async function chatGemini(key, model, msgs, onDelta, signal) {
     body: JSON.stringify(body),
     signal
   }, base, { signal });
-  if (!res.ok) throw new Error(errorFrom(await readJson(res).catch(() => null), res.status));
+  if (!res.ok) throw statusError(await readJson(res).catch(() => null), res.status);
   let blocked = '';
   await sseStream(res, ev => {
     if (ev.__whole) {
@@ -1369,12 +1382,13 @@ async function chatAnthropic(key, model, msgs, onDelta, signal) {
     model, max_tokens: 4096, stream: true,
     messages: msgs.map(m => {
       const imgs = (m.atts || []).filter(a => a.kind === 'image');
-      if (!imgs.length) return { role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text || '' };
+      const auds = (m.atts || []).filter(a => a.kind === 'audio' && a.b64);
+      if (!imgs.length && !auds.length) return { role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text || '' };
       return {
         role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: [{ type: 'text', text: m.text || '' }].concat(imgs.map(a => ({
-          type: 'image', source: { type: 'base64', media_type: a.mime, data: a.b64 }
-        })))
+        content: [{ type: 'text', text: m.text || '' }]
+          .concat(imgs.map(a => ({ type: 'image', source: { type: 'base64', media_type: a.mime, data: a.b64 } })))
+          .concat(auds.map(a => ({ type: 'audio', source: { type: 'base64', media_type: a.mime || 'audio/wav', data: a.b64 } })))
       };
     })
   };
@@ -1389,7 +1403,7 @@ async function chatAnthropic(key, model, msgs, onDelta, signal) {
     body: JSON.stringify(body),
     signal
   }, base, { signal });
-  if (!res.ok) throw new Error(errorFrom(await readJson(res).catch(() => null), res.status));
+  if (!res.ok) throw statusError(await readJson(res).catch(() => null), res.status);
   let midError = '';
   await sseStream(res, ev => {
     if (ev.__whole) {
@@ -1419,7 +1433,12 @@ async function pollUntil(fetchStep, signal, onStatus, label) {
 
 async function chatTask(key, model, msgs, onDelta, signal, onStatus, kind) {
   const last = msgs[msgs.length - 1];
-  const prompt = (last && last.text) || '';
+  const clip = (last && (last.atts || []).filter(a => a.kind === 'audio')) || [];
+  let prompt = (last && last.text) || '';
+  if (clip.length) {
+    const secs = clip[0].secs ? clip[0].secs + 's ' : '';
+    prompt = (prompt ? prompt + ' ' : '') + '[voice note attached: ' + secs + 'audio]';
+  }
   kind = kind || 'video';
   const base = baseOf(key);
   const convId = state.active ? state.active.convId : null;
