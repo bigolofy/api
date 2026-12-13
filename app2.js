@@ -329,7 +329,7 @@ function bubble(m, convId) {
   node.dataset.mid = m.id || '';
 
   if (m.error) {
-    node.appendChild(el('strong', null, t('chat.failedTitle')));
+    node.appendChild(el('strong', null, t(m.errorKind === 'refused' ? 'chat.refusedTitle' : 'chat.failedTitle')));
     node.appendChild(el('div', null, m.text || ''));
   } else {
     node.appendChild(el('div', 'msg-text', m.text || ''));
@@ -344,6 +344,8 @@ function bubble(m, convId) {
       if (src) img.src = src;
       img.alt = a.name || 'image';
       wrap.appendChild(img);
+    } else if (a.kind === 'audio' && !safeAttSrc(a)) {
+      wrap.appendChild(el('span', 'fileline', (a.name || mt('note')) + ' \u00b7 ' + mt('sent') + (a.secs ? ' \u00b7 ' + a.secs + 's' : '')));
     } else if (a.kind === 'audio') {
       const au = document.createElement('audio');
       au.controls = true;
@@ -1017,6 +1019,7 @@ async function send() {
     } else {
       const offline = !!(e.network || e.name === 'TypeError' || navigator.onLine === false);
       reply.error = true;
+      reply.errorKind = e.refused ? 'refused' : 'failed';
       reply.chip = offline ? 'offline' : 'failed';
       reply.retryable = true;
       reply.text = (e.message || String(e)) + '\n\n' + t('chat.nothingResent');
@@ -1030,6 +1033,7 @@ async function send() {
   }
   clearInterval(persistTimer);
   flush();
+  if (!reply.error) dropAudioPayloads(conv);
   controller = null;
   $('#sendBtn').hidden = false;
   $('#stopBtn').hidden = true;
@@ -1060,6 +1064,183 @@ async function retryReply(convId, replyId) {
   if (!state.active || state.active.convId !== convId) openConv(convId);
   else renderChat();
   await send();
+}
+
+/* ---------------- voice notes ---------------- */
+
+/* Only a Gemini key can take audio: it is the one request builder that
+   forwards a clip. Everything else would drop it silently, so the mic stays
+   honest and says so instead of recording something that goes nowhere. */
+const MAX_REC_MS = 30000;
+const MAX_WAV_BYTES = 4 * 1024 * 1024;
+
+const MIC_TEXT = {
+  ar: {
+    noAudio: 'هاد الموديل ما كياخدش الصوت. ختار موديل من Gemini باش تصيفط رسالة صوتية.',
+    blocked: 'الميكرو مسدود. سمح للمتصفح بالميكرو وعاود.',
+    failed: 'ما قدرناش نسجلو الصوت. عاود جرب.',
+    tooBig: 'التسجيل طويل بزاف. خليه أقصر من 30 ثانية.',
+    note: 'رسالة صوتية',
+    sent: 'تصيفطت',
+    recording: 'كنسجل...'
+  },
+  en: {
+    noAudio: 'This model does not take voice. Pick a Gemini model to send a voice note.',
+    blocked: 'The microphone is blocked. Allow it in the browser and try again.',
+    failed: 'Could not record the audio. Try again.',
+    tooBig: 'That recording is too long. Keep it under 30 seconds.',
+    note: 'voice note',
+    sent: 'sent',
+    recording: 'recording...'
+  }
+};
+
+function mt(k) {
+  const tb = MIC_TEXT[lang] || MIC_TEXT.ar;
+  return tb[k] || MIC_TEXT.en[k] || k;
+}
+
+function writeWav(view, offset, text) {
+  for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+}
+
+/* Gemini accepts wav; phones record webm or mp4. Decode, downmix to mono,
+   resample to 16 kHz and hand back a small wav so the clip stays light. */
+async function toWav(blob) {
+  const bytes = await blob.arrayBuffer();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC();
+  let decoded;
+  try {
+    decoded = await new Promise((res, rej) => ctx.decodeAudioData(bytes.slice(0), res, rej));
+  } finally {
+    try { ctx.close(); } catch (e) {}
+  }
+  const rate = 16000;
+  const frames = Math.max(1, Math.ceil(decoded.duration * rate));
+  const off = new OfflineAudioContext(1, frames, rate);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start();
+  const rendered = await off.startRendering();
+  const pcm = rendered.getChannelData(0);
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const view = new DataView(buf);
+  writeWav(view, 0, 'RIFF');
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  writeWav(view, 8, 'WAVE');
+  writeWav(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeWav(view, 36, 'data');
+  view.setUint32(40, pcm.length * 2, true);
+  let o = 44;
+  for (let i = 0; i < pcm.length; i++, o += 2) {
+    const v = Math.max(-1, Math.min(1, pcm[i]));
+    view.setInt16(o, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+  }
+  return { blob: new Blob([view], { type: 'audio/wav' }), secs: Math.round(decoded.duration * 10) / 10 };
+}
+
+async function startRec() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) { toast(mt('failed')); return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    toast(mt('blocked'), 4200);
+    return;
+  }
+  recChunks = [];
+  const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm'
+    : MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
+  let rec;
+  try {
+    rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  } catch (e) {
+    stream.getTracks().forEach(t => t.stop());
+    toast(mt('failed'));
+    return;
+  }
+  recorder = rec;
+  rec.ondataavailable = e => { if (e.data.size) recChunks.push(e.data); };
+  rec.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    const type = rec.mimeType || mime || 'audio/webm';
+    const blob = new Blob(recChunks, { type });
+    recChunks = [];
+    if (recorder === rec) recorder = null;
+    clearInterval(recTimer);
+    $('#recStrip').hidden = true;
+    $('#micBtn').classList.remove('rec');
+    if (!blob.size) { toast(mt('failed')); return; }
+    try {
+      const wav = await toWav(blob);
+      if (wav.blob.size > MAX_WAV_BYTES) { toast(mt('tooBig'), 4600); return; }
+      const dataUrl = await blobToDataUrl(wav.blob);
+      pendingAtts.push({ kind: 'audio', name: mt('note'), mime: 'audio/wav', dataUrl, b64: dataUrl.split(',')[1], secs: wav.secs });
+      renderAttachStrip();
+      const conv = currentConv();
+      if (conv) { conv.draft = $('#input').value; save(); }
+    } catch (e) {
+      toast(mt('failed'), 4200);
+    }
+  };
+  rec.start();
+  recStart = Date.now();
+  $('#recStrip').hidden = false;
+  $('#micBtn').classList.add('rec');
+  recTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - recStart) / 1000);
+    $('#recTime').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    if (s * 1000 >= MAX_REC_MS) stopRec();
+  }, 500);
+}
+
+function stopRec() {
+  const rec = recorder;
+  if (!rec) return;
+  clearInterval(recTimer);
+  $('#recStrip').hidden = true;
+  $('#micBtn').classList.remove('rec');
+  if (rec.state !== 'inactive') rec.stop();
+}
+
+function cancelRec() {
+  const rec = recorder;
+  recorder = null;
+  recChunks = [];
+  clearInterval(recTimer);
+  if (rec) {
+    rec.onstop = null;
+    rec.ondataavailable = null;
+    try { if (rec.state !== 'inactive') rec.stop(); } catch (e) {}
+    try { if (rec.stream) rec.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  }
+  $('#recStrip').hidden = true;
+  $('#micBtn').classList.remove('rec');
+}
+
+/* After a clip has gone to the provider, keep the line but drop the bytes,
+   so his encrypted store does not fill up with audio. */
+function dropAudioPayloads(conv) {
+  if (!conv) return false;
+  let changed = false;
+  (conv.messages || []).forEach(m => (m.atts || []).forEach(a => {
+    if (a.kind === 'audio' && (a.dataUrl || a.b64)) {
+      delete a.dataUrl;
+      delete a.b64;
+      a.sent = true;
+      changed = true;
+    }
+  }));
+  return changed;
 }
 
 /* ---------------- attachments ---------------- */
@@ -1118,54 +1299,6 @@ async function handleFile(file) {
   pendingAtts.push({ kind: 'text', name: file.name.slice(0, 80), text: text.slice(0, 20000) });
   renderAttachStrip();
   if (text.length > 20000) toast('File trimmed to 20,000 characters');
-}
-
-async function startRec() {
-  if (!navigator.mediaDevices || !window.MediaRecorder) { toast('This browser cannot record audio'); return; }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    recChunks = [];
-    const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
-    recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-    recorder.ondataavailable = e => { if (e.data.size) recChunks.push(e.data); };
-    recorder.onstop = async () => {
-      stream.getTracks().forEach(t => t.stop());
-      const blob = new Blob(recChunks, { type: recorder.mimeType || 'audio/webm' });
-      if (blob.size > 6 * 1024 * 1024) { toast('That recording is too large'); return; }
-      const dataUrl = await blobToDataUrl(blob);
-      pendingAtts.push({ kind: 'audio', name: 'voice note', mime: blob.type, dataUrl, b64: dataUrl.split(',')[1] });
-      renderAttachStrip();
-    };
-    recorder.start();
-    recStart = Date.now();
-    $('#recStrip').hidden = false;
-    $('#micBtn').classList.add('rec');
-    recTimer = setInterval(() => {
-      const s = Math.floor((Date.now() - recStart) / 1000);
-      $('#recTime').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-      if (s >= 60) stopRec();
-    }, 500);
-  } catch (e) { toast('Microphone blocked'); }
-}
-
-function stopRec() {
-  if (!recorder) return;
-  clearInterval(recTimer);
-  $('#recStrip').hidden = true;
-  $('#micBtn').classList.remove('rec');
-  if (recorder.state !== 'inactive') recorder.stop();
-  recorder = null;
-}
-
-function cancelRec() {
-  if (!recorder) return;
-  clearInterval(recTimer);
-  recorder.onstop = null;
-  if (recorder.state !== 'inactive') recorder.stop();
-  if (recorder.stream) recorder.stream.getTracks().forEach(t => t.stop());
-  recorder = null;
-  $('#recStrip').hidden = true;
-  $('#micBtn').classList.remove('rec');
 }
 
 function blobToDataUrl(blob) {
@@ -1437,7 +1570,11 @@ function wire() {
   $('#chatEmptyBtn').addEventListener('click', () => { if (!state.keys.length) openWizard(null); else setTab('models'); });
   $('#attachBtn').addEventListener('click', () => $('#filePicker').click());
   $('#filePicker').addEventListener('change', e => { handleFile(e.target.files[0]); e.target.value = ''; });
-  $('#micBtn').addEventListener('click', () => { recorder ? stopRec() : startRec(); });
+  $('#micBtn').addEventListener('click', () => {
+    if (recorder) { stopRec(); return; }
+    if (!currentConv()) { toast(t('chat.pickModel')); return; }
+    startRec();
+  });
   $('#recStop').addEventListener('click', stopRec);
   $('#recCancel').addEventListener('click', cancelRec);
   $('#manageStorage').addEventListener('click', manageStorage);
