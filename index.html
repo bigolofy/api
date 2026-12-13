@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -15,45 +15,64 @@
 </head>
 <body>
 
+<!-- ============ WELCOME / LOCK ============ -->
 <div id="lockScreen" class="lock" hidden>
   <div class="lock-card">
     <div class="lock-mark" aria-hidden="true">
       <svg viewBox="0 0 64 64"><rect x="14" y="28" width="36" height="26" rx="8"/><path d="M22 28v-6a10 10 0 0 1 20 0v6"/><circle cx="32" cy="41" r="3"/></svg>
     </div>
-    <h1 id="lockTitle">Unlock</h1>
-    <p id="lockText">Enter your passphrase to open your keys.</p>
-    <input id="lockPass" type="password" autocomplete="current-password" placeholder="Passphrase" spellcheck="false">
-    <input id="lockConfirm" type="password" autocomplete="new-password" placeholder="Passphrase again" spellcheck="false" hidden>
+    <h1 id="lockTitle" dir="auto">API</h1>
+    <ul id="lockIntro" class="lock-intro" hidden>
+      <li data-i18n="lock.intro1" dir="auto"></li>
+      <li data-i18n="lock.intro2" dir="auto"></li>
+      <li data-i18n="lock.intro3" dir="auto"></li>
+    </ul>
+    <p id="lockText" dir="auto"></p>
+    <div id="lockFields">
+      <input id="lockPass" type="password" autocomplete="current-password" spellcheck="false" data-i18n-ph="lock.ph.pass">
+      <input id="lockConfirm" type="password" autocomplete="new-password" spellcheck="false" data-i18n-ph="lock.ph.pass2" hidden>
+      <p id="lockMatch" class="lock-match" hidden></p>
+    </div>
     <p id="lockError" class="lock-err"></p>
     <button id="lockBtn" class="btn primary lock-btn">Unlock</button>
-    <p class="lock-note">Keys are stored on this device only, encrypted with this passphrase, and sent only as authentication to the address you configure for each key. There is no recovery for a forgotten passphrase.</p>
+    <div class="lang-toggle" id="lockLang">
+      <button type="button" data-lang="ar">العربية</button>
+      <button type="button" data-lang="en">English</button>
+    </div>
+    <p class="lock-note" id="lockNote"></p>
   </div>
 </div>
 
 <div id="appShell" hidden>
 
 <header class="topbar" id="topbar">
-  <button class="tb-btn" id="backBtn" aria-label="Back" hidden>
+  <button class="tb-btn" id="backBtn" aria-label="Back" data-i18n-aria="common.back" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
   </button>
-  <div class="tb-title" id="tbTitle">API</div>
-  <div class="tb-sub" id="tbSub"></div>
-  <button class="tb-btn" id="refreshBtn" aria-label="Refresh models" hidden>
+  <div class="tb-text">
+    <div class="tb-title" id="tbTitle" dir="auto">API</div>
+    <div class="tb-sub" id="tbSub" dir="auto"></div>
+  </div>
+  <button class="tb-btn" id="refreshBtn" aria-label="Refresh models" data-i18n-aria="models.refresh" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4"/></svg>
   </button>
+  <button class="tb-btn" id="chatNewBtn" aria-label="New chat" data-i18n-aria="chat.new" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+  </button>
+  <button class="tb-btn" id="langBtn" aria-label="Language">EN</button>
 </header>
 
 <main id="main">
 
-  <!-- KEYS -->
+  <!-- ============ KEYS ============ -->
   <section class="screen" id="screen-keys">
     <div class="hero">
-      <h1>Your keys</h1>
-      <p>Paste a key from any provider. Everything it can reach shows up on the next screen. Keys are stored on this device only, encrypted, and sent only as authentication to the address you configure for that key. Never to us, never to a third party.</p>
+      <h1 data-i18n="keys.hero.title" dir="auto">Your keys</h1>
+      <p id="heroText" data-i18n="keys.hero.text" dir="auto"></p>
       <div class="hero-actions">
-        <button id="relayBtn" class="linkbtn">Relay</button>
-        <button id="manageStorage" class="linkbtn">Storage</button>
-        <button id="lockBtn2" class="linkbtn">Lock now</button>
+        <button id="relayBtn" class="linkbtn" data-i18n="keys.hero.relay" dir="auto">Relay</button>
+        <button id="manageStorage" class="linkbtn" data-i18n="keys.hero.storage" dir="auto">Storage</button>
+        <button id="lockBtn2" class="linkbtn" data-i18n="keys.hero.lock" dir="auto">Lock now</button>
       </div>
     </div>
     <div id="keyList" class="key-list"></div>
@@ -61,58 +80,83 @@
       <div class="empty-art" aria-hidden="true">
         <svg viewBox="0 0 64 64"><rect x="8" y="20" width="48" height="28" rx="8"/><circle cx="22" cy="34" r="4"/><path d="M34 34h14"/></svg>
       </div>
-      <p class="empty-title">No keys yet</p>
-      <p class="empty-text">Add your first key and its models load by themselves.</p>
+      <p class="empty-title" data-i18n="keys.empty.title" dir="auto">No keys yet</p>
+      <p class="empty-text" data-i18n="keys.empty.text" dir="auto">Add your first key and its models load by themselves.</p>
     </div>
     <button class="fab" id="addKeyBtn">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-      <span>Add key</span>
+      <span data-i18n="keys.add" dir="auto">Add key</span>
     </button>
   </section>
 
-  <!-- MODELS -->
+  <!-- ============ MODELS ============ -->
   <section class="screen" id="screen-models" hidden>
     <div class="searchbar">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/></svg>
-      <input id="modelSearch" type="search" placeholder="Search models" autocomplete="off" spellcheck="false">
+      <input id="modelSearch" type="search" autocomplete="off" spellcheck="false" data-i18n-ph="models.search">
+    </div>
+    <div class="filters" id="modelFilters">
+      <button class="fchip" data-kind="all" aria-pressed="true" data-i18n="models.filter.all" dir="auto">All</button>
+      <button class="fchip" data-kind="chat" aria-pressed="false" data-i18n="models.filter.chat" dir="auto">Chat</button>
+      <button class="fchip" data-kind="image" aria-pressed="false" data-i18n="models.filter.image" dir="auto">Image</button>
+      <button class="fchip" data-kind="video" aria-pressed="false" data-i18n="models.filter.video" dir="auto">Video</button>
     </div>
     <div id="modelGroups"></div>
     <div id="modelsEmpty" class="empty" hidden>
-      <p class="empty-title">Nothing here yet</p>
-      <p class="empty-text">Add a key first, then its models appear automatically.</p>
+      <p class="empty-title" id="modelsEmptyTitle" dir="auto">Nothing here yet</p>
+      <p class="empty-text" id="modelsEmptyText" dir="auto">Add a key first, then its models appear automatically.</p>
+      <button class="btn primary empty-btn" id="modelsEmptyBtn" hidden>Add a key</button>
     </div>
   </section>
 
-  <!-- CHAT -->
+  <!-- ============ CHATS (archive) ============ -->
+  <section class="screen" id="screen-chats" hidden>
+    <button class="btn primary wide" id="newChatBtn">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      <span data-i18n="chats.new" dir="auto">New chat</span>
+    </button>
+    <div class="searchbar archive-search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/></svg>
+      <input id="chatSearch" type="search" autocomplete="off" spellcheck="false" data-i18n-ph="chats.search">
+    </div>
+    <div id="chatList" class="chat-list"></div>
+    <div id="chatsEmpty" class="empty" hidden>
+      <p class="empty-title" data-i18n="chats.empty.title" dir="auto">No conversations yet</p>
+      <p class="empty-text" data-i18n="chats.empty.text" dir="auto">Every conversation you start lands here with a title, so you can find it later.</p>
+    </div>
+  </section>
+
+  <!-- ============ CHAT ============ -->
   <section class="screen" id="screen-chat" hidden>
     <div id="chatScroll" class="chat-scroll">
       <div id="chatEmpty" class="empty">
-        <p class="empty-title" id="chatEmptyTitle">Pick a model</p>
-        <p class="empty-text" id="chatEmptyText">Choose one on the Models screen to start a conversation.</p>
+        <p class="empty-title" id="chatEmptyTitle" dir="auto">Choose a model</p>
+        <p class="empty-text" id="chatEmptyText" dir="auto"></p>
+        <button class="btn primary empty-btn" id="chatEmptyBtn" hidden>Choose a model</button>
       </div>
       <div id="messages" class="messages"></div>
     </div>
     <div class="composer" id="composer">
       <div class="attach-strip" id="attachStrip" hidden></div>
       <div class="composer-row">
-        <textarea id="input" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
-        <button class="cbtn" id="attachBtn" aria-label="Attach a file">
+        <textarea id="input" rows="1" enterkeyhint="send" data-i18n-ph="chat.ph"></textarea>
+        <button class="cbtn" id="attachBtn" aria-label="Attach a file" data-i18n-aria="chat.attach">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         </button>
-        <button class="cbtn" id="micBtn" aria-label="Record a voice note">
+        <button class="cbtn" id="micBtn" aria-label="Record a voice note" data-i18n-aria="chat.mic">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
         </button>
-        <button class="cbtn send" id="sendBtn" aria-label="Send">
+        <button class="cbtn send" id="sendBtn" aria-label="Send" data-i18n-aria="chat.send">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l16-8-6 16-3-6-7-2z"/></svg>
         </button>
-        <button class="cbtn stop" id="stopBtn" aria-label="Stop" hidden>
+        <button class="cbtn stop" id="stopBtn" aria-label="Stop" data-i18n-aria="chat.stop" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
         </button>
       </div>
       <div class="rec-strip" id="recStrip" hidden>
         <span class="rec-dot"></span><span id="recTime">0:00</span>
-        <button id="recStop">Stop and attach</button>
-        <button id="recCancel">Cancel</button>
+        <button id="recStop" data-i18n="chat.recStop" dir="auto">Stop and attach</button>
+        <button id="recCancel" data-i18n="chat.recCancel" dir="auto">Cancel</button>
       </div>
     </div>
   </section>
@@ -122,62 +166,116 @@
 <nav class="tabbar" id="tabbar">
   <button class="tab" data-tab="keys" aria-current="page">
     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="12" rx="3"/><circle cx="9" cy="13" r="2"/><path d="M13 13h5"/></svg>
-    <span>Keys</span>
+    <span data-i18n="tab.keys" dir="auto">Keys</span>
   </button>
-  <button class="tab" data-tab="models">
+  <button class="tab" data-tab="models" aria-current="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
-    <span>Models</span>
+    <span data-i18n="tab.models" dir="auto">Models</span>
   </button>
-  <button class="tab" data-tab="chat">
+  <button class="tab" data-tab="chats" aria-current="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v9H9l-5 4z"/><path d="M4 17h13"/></svg>
+    <span data-i18n="tab.chats" dir="auto">Chats</span>
+  </button>
+  <button class="tab" data-tab="chat" aria-current="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
-    <span>Chat</span>
+    <span data-i18n="tab.chat" dir="auto">Chat</span>
   </button>
 </nav>
 </div>
 
-<!-- ADD / EDIT KEY SHEET -->
-<div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
-<div class="sheet" id="keySheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden>
-  <div class="sheet-grab"></div>
-  <h2 id="sheetTitle">Add a key</h2>
-  <label class="field">
-    <span>Name</span>
-    <input id="fName" type="text" placeholder="Google, Numes, WaveSpeed..." autocomplete="off">
-  </label>
-  <label class="field">
-    <span>Provider</span>
-    <select id="fProvider"></select>
-  </label>
-  <label class="field">
-    <span>Base URL</span>
-    <input id="fBase" type="url" inputmode="url" autocomplete="off" spellcheck="false">
-  </label>
-  <label class="field">
-    <span>API key</span>
-    <input id="fKey" type="password" autocomplete="off" spellcheck="false" placeholder="paste the key">
-    <button type="button" class="reveal" id="revealBtn" aria-label="Show key">show</button>
-  </label>
-  <div class="dest" id="destBox"></div>
-  <p class="hint" id="providerHint"></p>
-  <div class="sheet-actions">
-    <button class="btn ghost" id="sheetCancel">Cancel</button>
-    <button class="btn primary" id="sheetSave">Save and load models</button>
+<!-- ============ GUIDED KEY SETUP ============ -->
+<div class="wiz" id="wiz" hidden role="dialog" aria-modal="true" aria-labelledby="wizTitle">
+  <div class="wiz-head">
+    <button class="tb-btn" id="wizBack" aria-label="Back" data-i18n-aria="common.back">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+    </button>
+    <div class="tb-text">
+      <div class="tb-title" id="wizTitle">Add a key</div>
+      <div class="tb-sub" id="wizStep"></div>
+    </div>
+    <button class="tb-btn" id="wizClose" aria-label="Close" data-i18n-aria="common.close">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+
+  <div class="wiz-body" id="wizBody">
+
+    <section class="wstep" id="wizA" hidden>
+      <h2 data-i18n="wiz.provider.title" dir="auto">Where is the key from?</h2>
+      <p class="hint" data-i18n="wiz.provider.hint" dir="auto"></p>
+      <div class="prov-grid" id="provGrid"></div>
+    </section>
+
+    <section class="wstep" id="wizB" hidden>
+      <h2 data-i18n="wiz.address.title" dir="auto">Where should the key go?</h2>
+      <label class="field">
+        <span data-i18n="wiz.address.label" dir="auto">Provider address (Base URL)</span>
+        <input id="fBase" type="url" inputmode="url" autocomplete="off" spellcheck="false">
+      </label>
+      <p class="hint" id="providerHint" dir="auto"></p>
+      <div class="divider"></div>
+      <div class="switch-row">
+        <div class="switch-copy">
+          <div class="switch-title" data-i18n="wiz.relay.title" dir="auto">Relay</div>
+          <div class="switch-sub" data-i18n="wiz.relay.hint" dir="auto"></div>
+        </div>
+        <button class="switch" id="relayToggle" role="switch" aria-checked="false"><span></span></button>
+      </div>
+      <div id="relayBlock" hidden>
+        <label class="field">
+          <span data-i18n="wiz.relay.label" dir="auto">Relay address</span>
+          <input id="fRelay" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://your-worker.workers.dev">
+        </label>
+        <p class="hint" data-i18n="wiz.relay.note" dir="auto"></p>
+      </div>
+      <div class="dest" id="destBox" dir="auto"></div>
+    </section>
+
+    <section class="wstep" id="wizC" hidden>
+      <h2 data-i18n="wiz.key.title" dir="auto">The key itself</h2>
+      <label class="field">
+        <span data-i18n="wiz.key.name" dir="auto">Name</span>
+        <input id="fName" type="text" autocomplete="off" data-i18n-ph="wiz.key.namePh">
+      </label>
+      <label class="field">
+        <span data-i18n="wiz.key.key" dir="auto">API key</span>
+        <input id="fKey" type="password" autocomplete="off" spellcheck="false" data-i18n-ph="wiz.key.ph">
+        <button type="button" class="reveal" id="revealBtn" data-i18n="common.show" dir="auto">show</button>
+      </label>
+      <p class="hint" id="keyNote" dir="auto"></p>
+    </section>
+
+    <section class="wstep" id="wizD" hidden>
+      <h2 data-i18n="wiz.review.title" dir="auto">Before saving</h2>
+      <div class="review" id="reviewBox" dir="auto"></div>
+    </section>
+
+    <section class="wstep" id="wizE" hidden>
+      <div class="result" id="resultBox" dir="auto"></div>
+    </section>
+
+  </div>
+
+  <div class="wiz-foot" id="wizFoot">
+    <button class="btn ghost" id="wizCancel" data-i18n="common.cancel" dir="auto">Cancel</button>
+    <button class="btn primary" id="wizNext" data-i18n="common.next" dir="auto">Next</button>
   </div>
 </div>
 
+<!-- ============ RELAY SHEET ============ -->
 <div class="sheet-backdrop" id="relayBackdrop" hidden></div>
 <div class="sheet" id="relaySheet" role="dialog" aria-modal="true" aria-labelledby="relayTitle" hidden>
   <div class="sheet-grab"></div>
-  <h2 id="relayTitle">Relay</h2>
-  <p class="hint">Some providers refuse calls from a browser. Put your relay worker address here and every request goes through it instead. The relay forwards your key to the provider you chose and never stores it.</p>
+  <h2 id="relayTitle" data-i18n="relay.title" dir="auto">Relay</h2>
+  <p class="hint" data-i18n="relay.hint" dir="auto"></p>
   <label class="field">
-    <span>Relay address</span>
-    <input id="fRelay" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://your-worker.workers.dev">
+    <span data-i18n="wiz.relay.label" dir="auto">Relay address</span>
+    <input id="fRelay2" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://your-worker.workers.dev">
   </label>
-  <div class="dest" id="relayDest"></div>
+  <div class="dest" id="relayDest" dir="auto"></div>
   <div class="sheet-actions">
-    <button class="btn ghost" id="relayClear">Turn off</button>
-    <button class="btn primary" id="relaySave">Save</button>
+    <button class="btn ghost" id="relayClear" data-i18n="relay.off" dir="auto">Turn off</button>
+    <button class="btn primary" id="relaySave" data-i18n="common.save" dir="auto">Save</button>
   </div>
 </div>
 
