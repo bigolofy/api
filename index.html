@@ -50,6 +50,7 @@
       <h1>Your keys</h1>
       <p>Paste a key from any provider. Everything it can reach shows up on the next screen. Keys are stored on this device only, encrypted, and sent only as authentication to the address you configure for that key. Never to us, never to a third party.</p>
       <div class="hero-actions">
+        <button id="relayBtn" class="linkbtn">Relay</button>
         <button id="manageStorage" class="linkbtn">Storage</button>
         <button id="lockBtn2" class="linkbtn">Lock now</button>
       </div>
@@ -160,6 +161,22 @@
   <div class="sheet-actions">
     <button class="btn ghost" id="sheetCancel">Cancel</button>
     <button class="btn primary" id="sheetSave">Save and load models</button>
+  </div>
+</div>
+
+<div class="sheet-backdrop" id="relayBackdrop" hidden></div>
+<div class="sheet" id="relaySheet" role="dialog" aria-modal="true" aria-labelledby="relayTitle" hidden>
+  <div class="sheet-grab"></div>
+  <h2 id="relayTitle">Relay</h2>
+  <p class="hint">Some providers refuse calls from a browser. Put your relay worker address here and every request goes through it instead. The relay forwards your key to the provider you chose and never stores it.</p>
+  <label class="field">
+    <span>Relay address</span>
+    <input id="fRelay" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://your-worker.workers.dev">
+  </label>
+  <div class="dest" id="relayDest"></div>
+  <div class="sheet-actions">
+    <button class="btn ghost" id="relayClear">Turn off</button>
+    <button class="btn primary" id="relaySave">Save</button>
   </div>
 </div>
 
