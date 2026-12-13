@@ -3,10 +3,10 @@
 /* Cache name carries the version. Bump it on every release. */
 const CACHE = 'api-v6';
 const SHELL = [
-  './', 'index.html', 'app.css', 'app.js', 'recovery.js',
+  './', 'index.html', 'app.css', 'app.js', 'app2.js', 'recovery.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png'
 ];
-const SHELL_NAMES = new Set(['index.html', 'app.css', 'app.js', 'recovery.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png']);
+const SHELL_NAMES = new Set(['index.html', 'app.css', 'app.js', 'app2.js', 'recovery.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png']);
 
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
