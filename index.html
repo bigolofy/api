@@ -14,6 +14,23 @@
 </head>
 <body>
 
+<div id="lockScreen" class="lock" hidden>
+  <div class="lock-card">
+    <div class="lock-mark" aria-hidden="true">
+      <svg viewBox="0 0 64 64"><rect x="14" y="28" width="36" height="26" rx="8"/><path d="M22 28v-6a10 10 0 0 1 20 0v6"/><circle cx="32" cy="41" r="3"/></svg>
+    </div>
+    <h1 id="lockTitle">Unlock</h1>
+    <p id="lockText">Enter your passphrase to open your keys.</p>
+    <input id="lockPass" type="password" autocomplete="current-password" placeholder="Passphrase" spellcheck="false">
+    <input id="lockConfirm" type="password" autocomplete="new-password" placeholder="Passphrase again" spellcheck="false" hidden>
+    <p id="lockError" class="lock-err"></p>
+    <button id="lockBtn" class="btn primary lock-btn">Unlock</button>
+    <p class="lock-note">Keys are stored on this device only, encrypted with this passphrase, and sent only as authentication to the address you configure for each key. There is no recovery for a forgotten passphrase.</p>
+  </div>
+</div>
+
+<div id="appShell" hidden>
+
 <header class="topbar" id="topbar">
   <button class="tb-btn" id="backBtn" aria-label="Back" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
@@ -31,7 +48,11 @@
   <section class="screen" id="screen-keys">
     <div class="hero">
       <h1>Your keys</h1>
-      <p>Paste a key from any provider. Everything it can reach shows up on the next screen. Keys stay on this device.</p>
+      <p>Paste a key from any provider. Everything it can reach shows up on the next screen. Keys are stored on this device only, encrypted, and sent only as authentication to the address you configure for that key. Never to us, never to a third party.</p>
+      <div class="hero-actions">
+        <button id="manageStorage" class="linkbtn">Storage</button>
+        <button id="lockBtn2" class="linkbtn">Lock now</button>
+      </div>
     </div>
     <div id="keyList" class="key-list"></div>
     <div id="keysEmpty" class="empty">
@@ -110,6 +131,7 @@
     <span>Chat</span>
   </button>
 </nav>
+</div>
 
 <!-- ADD / EDIT KEY SHEET -->
 <div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
@@ -133,6 +155,7 @@
     <input id="fKey" type="password" autocomplete="off" spellcheck="false" placeholder="paste the key">
     <button type="button" class="reveal" id="revealBtn" aria-label="Show key">show</button>
   </label>
+  <div class="dest" id="destBox"></div>
   <p class="hint" id="providerHint"></p>
   <div class="sheet-actions">
     <button class="btn ghost" id="sheetCancel">Cancel</button>
