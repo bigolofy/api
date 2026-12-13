@@ -1,7 +1,7 @@
 'use strict';
 
 /* Cache name carries the version. Bump it on every release. */
-const CACHE = 'api-v5';
+const CACHE = 'api-v6';
 const SHELL = [
   './', 'index.html', 'app.css', 'app.js', 'recovery.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png'
