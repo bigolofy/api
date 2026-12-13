@@ -260,7 +260,7 @@ async function encryptState(obj) {
 
 async function decryptState(rec, passphrase) {
   const kek = await deriveKek(passphrase, rec.kdf.salt, rec.kdf.iterations);
-  const raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.kdf.kekIv }, kek, rec.kdf.wrappedKey);
+  const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.kdf.kekIv }, kek, rec.kdf.wrappedKey));
   const key = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
   const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, key, rec.ct);
   return { key, raw, vault: { salt: rec.kdf.salt, iterations: rec.kdf.iterations, kekIv: rec.kdf.kekIv, wrappedKey: rec.kdf.wrappedKey }, data: JSON.parse(new TextDecoder().decode(bytes)) };
@@ -1121,6 +1121,18 @@ function bubble(m) {
   return node;
 }
 
+function renderChatTop() {
+  const conv = currentConv();
+  if (conv) {
+    $('#tbTitle').textContent = conv.modelName;
+    const k = keyById(conv.keyId);
+    $('#tbSub').textContent = k ? k.name : '';
+  } else {
+    $('#tbTitle').textContent = 'Chat';
+    $('#tbSub').textContent = '';
+  }
+}
+
 function renderChat() {
   const box = $('#messages');
   const conv = currentConv();
@@ -1128,9 +1140,8 @@ function renderChat() {
   box.textContent = '';
   $('#chatEmpty').hidden = !!(conv && conv.messages.length);
 
+  if (state.tab === 'chat') renderChatTop();
   if (!conv) {
-    $('#tbTitle').textContent = 'Chat';
-    $('#tbSub').textContent = '';
     $('#chatEmptyTitle').textContent = 'Pick a model';
     $('#chatEmptyText').textContent = 'Choose one on the Models screen to start a conversation.';
     $('#input').placeholder = 'Message';
@@ -1178,7 +1189,7 @@ function setTab(tab) {
   $('#refreshBtn').hidden = tab !== 'models';
   if (tab === 'keys') { $('#tbTitle').textContent = 'API'; }
   if (tab === 'models') { $('#tbTitle').textContent = 'Models'; $('#tbSub').textContent = ''; renderModels(); }
-  if (tab === 'chat') renderChat();
+  if (tab === 'chat') { renderChat(); renderChatTop(); }
   window.scrollTo(0, 0);
 }
 
@@ -1563,7 +1574,18 @@ async function doLockAction() {
       const legacy = readLegacy();
       state = legacy || { v: SCHEMA, keys: [], models: {}, chats: {}, active: null, tab: 'keys' };
       validateState(state);
-      await saveNow();
+      locked = false;                       // the first write must not be refused by the lock
+      const wrote = await saveNow();
+      let stored = null;
+      try { stored = await idbGet(DB_KEY); } catch (e) {}
+      if (!wrote || !stored) {
+        locked = true; dataKey = null;
+        try { if (dataKeyRaw) new Uint8Array(dataKeyRaw).fill(0); } catch (e) {}
+        dataKeyRaw = null;
+        activePass = null;
+        $('#lockError').textContent = 'This browser would not store the encrypted data. Private mode or blocked storage usually causes it.';
+        return;
+      }
       if (legacy) { try { localStorage.removeItem(LS_LEGACY); } catch (e) {} }
       hideLock();
       start();
@@ -1632,7 +1654,7 @@ async function changePassphrase() {
 function lockNow() {
   locked = true;
   dataKey = null;
-  if (dataKeyRaw) dataKeyRaw.fill(0);
+  try { if (dataKeyRaw) new Uint8Array(dataKeyRaw).fill(0); } catch (e) {}
   dataKeyRaw = null;
   activePass = null;
   controller = null;
