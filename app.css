@@ -231,3 +231,35 @@ main{
   border:1px solid var(--line);color:var(--muted);font-size:17px;line-height:1;display:grid;place-items:center}
 .mgroup-add:active{background:var(--surface2);color:var(--text)}
 .caret::after{width:3px;height:16px;border-radius:2px;opacity:.75}
+
+/* ---------- lock screen ---------- */
+.lock{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;
+  padding:22px;background:radial-gradient(120% 90% at 50% 0%,#151b2a 0%,#0b0d12 60%)}
+.lock[hidden]{display:none}
+.lock-card{width:100%;max-width:360px;text-align:center}
+.lock-mark{width:64px;height:64px;margin:0 auto 14px;color:var(--accent)}
+.lock-mark svg{width:64px;height:64px;stroke-width:2}
+.lock-card h1{margin:0 0 8px;font-size:24px;letter-spacing:-.3px}
+.lock-card p{margin:0 0 16px;color:var(--muted);font-size:13.5px;line-height:1.5}
+.lock-card .lock-btn{margin:8px 0 6px}
+.lock-card .lock-note{margin:24px 0 0;font-size:11.5px;color:#6d768c;line-height:1.55}
+.lock-card input{width:100%;height:50px;margin-bottom:10px;padding:0 14px;border-radius:14px;
+  background:var(--surface);border:1px solid var(--line);outline:none;font-size:16px}
+.lock-card input:focus{border-color:#33406a}
+.lock-err{color:var(--err);font-size:13px;min-height:18px;margin:0 0 10px}
+.lock-btn{display:block;width:100%;margin:6px 0 4px}
+.lock-note{font-size:11.5px;color:#6d768c;margin:26px 0 0;line-height:1.55}
+.hero-actions{display:flex;gap:16px;margin:-6px 0 16px}
+.linkbtn{color:var(--accent);font-size:13px;font-weight:600;padding:4px 0}
+/* ---------- destination box ---------- */
+.dest{margin:2px 2px 12px;padding:10px 12px;border-radius:12px;background:var(--surface);
+  border:1px solid var(--line);font-size:12.5px;line-height:1.45}
+.dest:empty{display:none}
+.dest.bad{color:var(--err);border-color:rgba(255,107,107,.4)}
+.dest.warn{border-color:rgba(255,184,77,.4)}
+.dest-host{color:var(--text)}
+.dest-label{color:var(--muted)}
+.dest-warn{color:var(--warn);margin-top:5px}
+/* ---------- message parts ---------- */
+.msg-text{display:inline;white-space:pre-wrap;word-wrap:break-word}
+.msg-status{font-size:11.5px;color:var(--muted);margin-top:6px}
