@@ -441,3 +441,12 @@ main{
 .lock-intro[hidden]{display:none}
 .empty-btn[hidden]{display:none}
 .btn.wide[hidden]{display:none}
+
+/* ---------- reply actions: read aloud, copy ---------- */
+.msg-actions{display:flex;gap:6px;margin-top:8px}
+.msg-act{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;
+  background:rgba(255,255,255,.05);border:1px solid var(--line);color:#a2abc0}
+.msg-act svg{width:17px;height:17px}
+.msg-act:active{background:var(--surface2);color:var(--text)}
+.msg-act.on{background:rgba(111,140,255,.18);border-color:rgba(111,140,255,.55);color:#cfd9ff}
+.msg.err .msg-actions{display:none}
