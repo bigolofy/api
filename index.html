@@ -16,7 +16,7 @@
 <body>
 
 <!-- ============ WELCOME / LOCK ============ -->
-<div id="lockScreen" class="lock" hidden>
+<div id="lockScreen" class="lock">
   <div class="lock-card">
     <div class="lock-mark" aria-hidden="true">
       <svg viewBox="0 0 64 64"><rect x="14" y="28" width="36" height="26" rx="8"/><path d="M22 28v-6a10 10 0 0 1 20 0v6"/><circle cx="32" cy="41" r="3"/></svg>
@@ -27,7 +27,7 @@
       <li data-i18n="lock.intro2" dir="auto"></li>
       <li data-i18n="lock.intro3" dir="auto"></li>
     </ul>
-    <p id="lockText" dir="auto"></p>
+    <p id="lockText" dir="auto">جار التحميل… Loading…</p>
     <div id="lockFields">
       <input id="lockPass" type="password" autocomplete="current-password" spellcheck="false" data-i18n-ph="lock.ph.pass">
       <input id="lockConfirm" type="password" autocomplete="new-password" spellcheck="false" data-i18n-ph="lock.ph.pass2" hidden>
