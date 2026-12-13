@@ -1496,6 +1496,15 @@ function wire() {
 }
 
 function start() {
+  try {
+    startInner();
+  } catch (e) {
+    console.error(e);
+    if (window.__apiFail) window.__apiFail('start: ' + (e && e.message ? e.message : e));
+  }
+}
+
+function startInner() {
   setLang(state.lang || lang, false);
   let conv = currentConv();
   if (!conv) {
@@ -1534,6 +1543,16 @@ function start() {
 }
 
 async function boot() {
+  window.__API_BOOTED = true;
+  try {
+    await bootInner();
+  } catch (e) {
+    console.error(e);
+    if (window.__apiFail) window.__apiFail('boot: ' + (e && e.message ? e.message : e));
+  }
+}
+
+async function bootInner() {
   setLang('ar', false);
   wire();
   wireLockTimers();
