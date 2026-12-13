@@ -359,6 +359,10 @@ function bubble(m, convId) {
     if (wrap.childNodes.length) node.appendChild(wrap);
   });
 
+  if (m.role === 'assistant' && !m.streaming && m.text && !m.error) {
+    node.appendChild(replyActions(m));
+  }
+
   if (m.hint === 'relay') {
     const box = el('div', 'hintbox');
     box.appendChild(el('div', 'hint-text', t('chat.relayHint')));
@@ -470,6 +474,7 @@ function scrollChat() {
 const TABS = ['keys', 'models', 'chats', 'chat'];
 
 function setTab(tab) {
+  if (tab !== 'chat') stopSpeaking();
   state.tab = tab;
   TABS.forEach(x => { $('#screen-' + x).hidden = x !== tab; });
   $$('.tab').forEach(b => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
@@ -891,6 +896,7 @@ function startChat(keyId, model) {
 function openConv(id) {
   const conv = convById(id);
   if (!conv) return;
+  stopSpeaking();
   state.active = { convId: id };
   save();
   setTab('chat');
@@ -943,6 +949,7 @@ async function send() {
   if (!key) { toast(t('chat.keyGone')); return; }
   if (originOf(key.base) !== conv.origin) { toast(t('chat.originChanged'), 6000); return; }
 
+  stopSpeaking();
   const userMsg = { id: uid(), role: 'user', text, atts: pendingAtts.slice(), ts: Date.now() };
   conv.messages.push(userMsg);
   const history = conv.messages.map(m => ({ role: m.role, text: m.text, atts: m.atts }));
@@ -1243,6 +1250,128 @@ function dropAudioPayloads(conv) {
   return changed;
 }
 
+/* ---------------- read aloud and copy ---------------- */
+
+const VOICE_TEXT = {
+  ar: {
+    speak: 'اقرا الجواب بصوت عالي',
+    stop: 'وقف القراية',
+    noVoice: 'ما كاينش صوت لهاد اللغة فهاد الجهاز.',
+    copied: 'تنسخ الجواب كامل',
+    copyFail: 'ما قدرناش ننسخو.',
+    copy: 'نسخ الجواب'
+  },
+  en: {
+    speak: 'Read this aloud',
+    stop: 'Stop reading',
+    noVoice: 'This device has no voice for that language.',
+    copied: 'Copied the whole answer',
+    copyFail: 'Could not copy.',
+    copy: 'Copy the answer'
+  }
+};
+
+function vt(k) {
+  const tb = VOICE_TEXT[lang] || VOICE_TEXT.ar;
+  return tb[k] || VOICE_TEXT.en[k] || k;
+}
+
+let speaking = { id: null, utter: null };
+
+function voiceLangOf(text) {
+  const body = String(text || '');
+  if ((body.match(/[\u0600-\u06FF]/g) || []).length > 2) return 'ar';
+  if ((body.match(/[\u0400-\u04FF]/g) || []).length > 2) return 'ru';
+  return 'en';
+}
+
+function voicesFor(l) {
+  try {
+    if (!window.speechSynthesis) return [];
+    return (speechSynthesis.getVoices() || []).filter(v => String(v.lang || '').toLowerCase().indexOf(l) === 0);
+  } catch (e) { return []; }
+}
+
+function stopSpeaking() {
+  try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) {}
+  if (speaking.id) {
+    const id = speaking.id;
+    speaking = { id: null, utter: null };
+    refreshSpeakButton(id);
+  }
+}
+
+function refreshSpeakButton(id) {
+  const node = document.querySelector('.msg[data-mid="' + id + '"] .msg-act.speak');
+  if (!node) return;
+  const on = speaking.id === id;
+  node.setAttribute('aria-pressed', on ? 'true' : 'false');
+  node.setAttribute('aria-label', on ? vt('stop') : vt('speak'));
+  node.title = on ? vt('stop') : vt('speak');
+  node.classList.toggle('on', on);
+}
+
+function speakMessage(m) {
+  if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') { toast(vt('noVoice'), 4200); return; }
+  if (speaking.id === m.id) { stopSpeaking(); return; }
+  stopSpeaking();
+  const l = voiceLangOf(m.text);
+  const voices = voicesFor(l);
+  if (!voices.length) { toast(vt('noVoice'), 4600); return; }
+  const u = new SpeechSynthesisUtterance(String(m.text || '').slice(0, 30000));
+  u.voice = voices[0];
+  u.lang = voices[0].lang || l;
+  u.onend = () => { if (speaking.utter === u) { speaking = { id: null, utter: null }; refreshSpeakButton(m.id); } };
+  u.onerror = () => { if (speaking.utter === u) { speaking = { id: null, utter: null }; refreshSpeakButton(m.id); } };
+  speaking = { id: m.id, utter: u };
+  try { speechSynthesis.speak(u); } catch (e) { speaking = { id: null, utter: null }; toast(vt('noVoice'), 4200); return; }
+  refreshSpeakButton(m.id);
+}
+
+async function copyMessage(m) {
+  const text = String(m.text || '');
+  if (!text) return;
+  let done = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    done = true;
+  } catch (e) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-1000px;left:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      done = document.execCommand('copy');
+      ta.remove();
+    } catch (e2) { done = false; }
+  }
+  toast(done ? vt('copied') : vt('copyFail'), 2200);
+}
+
+function replyActions(m) {
+  const row = el('div', 'msg-actions');
+  const speak = el('button', 'msg-act speak');
+  speak.type = 'button';
+  speak.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 9v6h3l4 4V5L7 9H4z"/><path d="M16 8.5a4.5 4.5 0 0 1 0 7"/><path d="M18.5 6a8 8 0 0 1 0 12"/></svg>';
+  speak.setAttribute('aria-pressed', speaking.id === m.id ? 'true' : 'false');
+  speak.setAttribute('aria-label', speaking.id === m.id ? vt('stop') : vt('speak'));
+  speak.title = speak.getAttribute('aria-label');
+  if (speaking.id === m.id) speak.classList.add('on');
+  speak.addEventListener('click', ev => { ev.stopPropagation(); speakMessage(m); });
+
+  const copy = el('button', 'msg-act copy');
+  copy.type = 'button';
+  copy.innerHTML = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3H6.5A2.5 2.5 0 0 0 4 5.5v6A2.5 2.5 0 0 0 6.5 14"/></svg>';
+  copy.setAttribute('aria-label', vt('copy'));
+  copy.title = vt('copy');
+  copy.addEventListener('click', ev => { ev.stopPropagation(); copyMessage(m); });
+
+  row.append(speak, copy);
+  return row;
+}
+
 /* ---------------- attachments ---------------- */
 
 function renderAttachStrip() {
@@ -1468,6 +1597,7 @@ async function changePassphrase() {
 }
 
 function lockNow() {
+  stopSpeaking();
   locked = true;
   dataKey = null;
   try { if (dataKeyRaw) new Uint8Array(dataKeyRaw).fill(0); } catch (e) {}
