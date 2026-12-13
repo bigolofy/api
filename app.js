@@ -1,14 +1,27 @@
 'use strict';
 
 /* ============================================================
-   API — one client for every model key you own
-   Static, no framework, no network calls except to the
-   provider you configured. Keys never leave this device.
+   API - one client for every model key you own.
+   Static, no framework. Keys are stored encrypted on this
+   device only, and sent only as authentication to the address
+   configured for that key. Never to us, never to a third party.
    ============================================================ */
 
-const LS_KEY = 'api.v1.state';
-const MAX_MSGS = 200;
-const IMG_MAX = 900;
+const SCHEMA = 2;
+const LS_LEGACY = 'api.v1.state';
+const DB_NAME = 'api-app';
+const DB_STORE = 'vault';
+const DB_KEY = 'state';
+const KDF_ITER = 310000;
+const IDLE_LOCK_MS = 5 * 60 * 1000;
+const HIDDEN_LOCK_MS = 60 * 1000;
+const CONNECT_TIMEOUT_MS = 20000;
+const IDLE_TIMEOUT_MS = 45000;
+const MAX_MODELS_PER_KEY = 2000;
+const MAX_JSON_BODY = 8 * 1024 * 1024;
+const TILES_PER_GROUP = 60;
+
+const KINDS = ['chat', 'image', 'video', 'audio', 'other'];
 
 /* ---------------- providers ---------------- */
 
@@ -23,7 +36,7 @@ const PROVIDERS = {
   gemini: {
     label: 'Google Gemini',
     base: 'https://generativelanguage.googleapis.com/v1beta',
-    hint: 'A key from Google AI Studio. Lists chat, image and video models, and reads them from the key itself.',
+    hint: 'A key from Google AI Studio. Lists chat, image and video models from the key itself.',
     discover: discoverGemini,
     chat: chatGemini
   },
@@ -44,7 +57,7 @@ const PROVIDERS = {
   wavespeed: {
     label: 'WaveSpeed (image + video)',
     base: 'https://api.wavespeed.ai/api/v3',
-    hint: 'WaveSpeed key. Lists 1,000+ image and video models with their prices.',
+    hint: 'WaveSpeed key. Lists image and video models with their prices.',
     discover: discoverWaveSpeed,
     chat: chatTask
   },
@@ -65,57 +78,54 @@ const PROVIDERS = {
   custom: {
     label: 'Something else (models by hand)',
     base: '',
-    hint: 'For a provider with no list endpoint: give the base URL and type the model id yourself.',
+    hint: 'For a provider with no list endpoint: give the https base URL and type the model id yourself.',
     discover: discoverNone,
     chat: chatOpenAI
   }
 };
 
+const KNOWN_HOSTS = {
+  openai: ['api.openai.com', 'api.groq.com', 'api.deepseek.com', 'api.x.ai', 'api.together.xyz', 'api.mistral.ai', 'openrouter.ai', 'api.numes.ai', 'apihub.agnes-ai.com'],
+  gemini: ['generativelanguage.googleapis.com'],
+  anthropic: ['api.anthropic.com'],
+  byteplus: ['ark.ap-southeast.bytepluses.com'],
+  wavespeed: ['api.wavespeed.ai'],
+  wavespeed_llm: ['llm.wavespeed.ai'],
+  runware: ['api.runware.ai']
+};
+
 /* ---------------- state ---------------- */
 
-let state = { keys: [], models: {}, chats: {}, active: null, tab: 'keys' };
+let state = { v: SCHEMA, keys: [], models: {}, chats: {}, active: null, tab: 'keys' };
+let dataKey = null;          // non-extractable CryptoKey, memory only
+let dataKeyRaw = null;       // Uint8Array, memory only, used to rewrap
+let vault = null;            // {salt, iterations, kekIv, wrappedKey}
+let saveTimer = null;
 let controller = null;
 let pendingAtts = [];
 let recorder = null, recTimer = null, recStart = 0, recChunks = [];
 let editingKeyId = null;
+let locked = true;
+let idleTimer = null, hiddenAt = 0;
+let searchTimer = null;
+let mediaJob = null;         // {keyId, model, kind, taskId, provider, startedAt, origin}
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 
-function load() {
-  try {
-    const raw = localStorage.getItem(LS_KEY);
-    if (raw) state = Object.assign(state, JSON.parse(raw));
-  } catch (e) { /* corrupt state, start clean */ }
-  if (!Array.isArray(state.keys)) state.keys = [];
-  if (!state.models) state.models = {};
-  if (!state.chats) state.chats = {};
-}
-
-function save() {
-  try {
-    localStorage.setItem(LS_KEY, JSON.stringify(state));
-  } catch (e) {
-    // quota: drop the oldest conversations and try once more
-    const ids = Object.keys(state.chats);
-    ids.slice(0, Math.ceil(ids.length / 2)).forEach(id => delete state.chats[id]);
-    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); }
-    catch (e2) { toast('Storage is full. Delete a conversation or a key.'); }
-  }
-}
-
 /* ---------------- small helpers ---------------- */
 
 function uid() {
-  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  const b = crypto.getRandomValues(new Uint8Array(8));
+  return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
 }
 
 function uuid() {
   if (crypto.randomUUID) return crypto.randomUUID();
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-    const r = Math.random() * 16 | 0;
-    return (c === 'x' ? r : (r & 3 | 8)).toString(16);
-  });
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
 }
 
 function hash(str) {
@@ -127,12 +137,12 @@ function hash(str) {
 function hueOf(str) { return hash(str) % 360; }
 
 function esc(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function toast(msg, ms = 2400) {
+function toast(msg, ms = 2600) {
   const t = $('#toast');
-  t.textContent = msg;
+  t.textContent = String(msg).slice(0, 300);
   t.hidden = false;
   clearTimeout(t._t);
   t._t = setTimeout(() => { t.hidden = true; }, ms);
@@ -148,10 +158,8 @@ function initials(name) {
     if (digit && w.length > 2) return (w[0] + digit[0]).toUpperCase();
     return w.slice(0, 2).toUpperCase();
   }
-  const first = tokens[0][0];
-  const last = tokens[tokens.length - 1][0];
-  if (first !== last) return (first + last).toUpperCase();
-  return (first + tokens[1][0]).toUpperCase();
+  const first = tokens[0][0], last = tokens[tokens.length - 1][0];
+  return (first !== last ? first + last : first + tokens[1][0]).toUpperCase();
 }
 
 let iconSeq = 0;
@@ -162,84 +170,349 @@ function iconSVG(seed, name) {
   const letters = initials(name);
   const fs = letters.length > 1 ? 15.5 : 19;
   const variant = hash(seed) % 4;
-  let deco = '';
-  if (variant === 0) {
-    deco = `<circle cx="35" cy="9" r="15" fill="#fff" opacity=".14"/>`;
-  } else if (variant === 1) {
-    deco = `<path d="M-6 32 L22 46 L50 28 L50 50 L-6 50 Z" fill="#000" opacity=".13"/>`;
-  } else if (variant === 2) {
-    deco = `<rect x="27" y="-7" width="24" height="24" rx="7" fill="#fff" opacity=".13" transform="rotate(20 39 5)"/>`;
-  } else {
-    deco = `<circle cx="8" cy="40" r="17" fill="#000" opacity=".10"/>`;
-  }
-  return `<svg viewBox="0 0 44 44" aria-hidden="true">
-    <defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="hsl(${h} 78% 63%)"/>
-      <stop offset="1" stop-color="hsl(${h2} 72% 47%)"/>
-    </linearGradient></defs>
-    <rect width="44" height="44" rx="13" fill="url(#${id})"/>
-    ${deco}
-    <text x="22" y="22" text-anchor="middle" dominant-baseline="central"
-      font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif"
-      font-size="${fs}" font-weight="800" fill="#0b0d12" opacity=".92">${esc(letters)}</text>
-  </svg>`;
+  let deco;
+  if (variant === 0) deco = '<circle cx="35" cy="9" r="15" fill="#fff" opacity=".14"/>';
+  else if (variant === 1) deco = '<path d="M-6 32 L22 46 L50 28 L50 50 L-6 50 Z" fill="#000" opacity=".13"/>';
+  else if (variant === 2) deco = '<rect x="27" y="-7" width="24" height="24" rx="7" fill="#fff" opacity=".13" transform="rotate(20 39 5)"/>';
+  else deco = '<circle cx="8" cy="40" r="17" fill="#000" opacity=".10"/>';
+  return '<svg viewBox="0 0 44 44" aria-hidden="true"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="1" y2="1">' +
+    '<stop offset="0" stop-color="hsl(' + h + ' 78% 63%)"/><stop offset="1" stop-color="hsl(' + h2 + ' 72% 47%)"/>' +
+    '</linearGradient></defs><rect width="44" height="44" rx="13" fill="url(#' + id + ')"/>' + deco +
+    '<text x="22" y="22" text-anchor="middle" dominant-baseline="central" font-family="-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif" font-size="' + fs + '" font-weight="800" fill="#0b0d12" opacity=".92">' + esc(letters) + '</text></svg>';
 }
 
 function keyById(id) { return state.keys.find(k => k.id === id); }
 
 function shortLabel(k) {
-  const map = {
-    openai: 'OpenAI-compatible', gemini: 'Gemini', anthropic: 'Claude', byteplus: 'BytePlus',
-    wavespeed: 'WaveSpeed', wavespeed_llm: 'WaveSpeed LLM', runware: 'Runware', custom: 'Custom'
-  };
+  const map = { openai: 'OpenAI-compatible', gemini: 'Gemini', anthropic: 'Claude', byteplus: 'BytePlus', wavespeed: 'WaveSpeed', wavespeed_llm: 'WaveSpeed LLM', runware: 'Runware', custom: 'Custom' };
   return map[k.provider] || k.provider;
 }
 
-function convId(keyId, modelId) { return keyId + '::' + modelId; }
+function safeKind(k) { return KINDS.includes(k) ? k : 'other'; }
+
+function originOf(base) {
+  try { return new URL(base).origin; } catch (e) { return ''; }
+}
+
+function convIdFor(key, modelId) {
+  return key.id + '::' + originOf(key.base) + '::' + modelId;
+}
 
 function currentConv() {
   if (!state.active) return null;
-  return state.chats[convId(state.active.keyId, state.active.modelId)] || null;
+  return state.chats[state.active.convId] || null;
 }
 
-/* ---------------- network helpers ---------------- */
+/* ---------------- encrypted store ---------------- */
 
-async function jfetch(url, opts) {
-  const res = await fetch(url, opts);
-  const text = await res.text();
-  let body = null;
-  try { body = text ? JSON.parse(text) : null; } catch (e) { body = { raw: text }; }
-  if (!res.ok) {
-    const msg = (body && (body.error && (body.error.message || body.error)) ) || body.message || ('HTTP ' + res.status);
-    const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-    err.status = res.status;
-    throw err;
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB_NAME, 1);
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains(DB_STORE)) r.result.createObjectStore(DB_STORE); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+
+async function idbGet(k) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(DB_STORE, 'readonly').objectStore(DB_STORE).get(k);
+    tx.onsuccess = () => res(tx.result);
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+async function idbSet(k, v) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(DB_STORE, 'readwrite').objectStore(DB_STORE).put(v, k);
+    tx.onsuccess = () => res(true);
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+async function deriveKek(passphrase, salt, iterations) {
+  const enc = new TextEncoder();
+  const material = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+  );
+}
+
+async function newVaultKeys(passphrase) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const kek = await deriveKek(passphrase, salt, KDF_ITER);
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  const kekIv = crypto.getRandomValues(new Uint8Array(12));
+  const wrappedKey = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: kekIv }, kek, raw);
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  return { vault: { salt, iterations: KDF_ITER, kekIv, wrappedKey }, key, raw };
+}
+
+async function encryptState(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, dataKey, bytes);
+  return { v: SCHEMA, iv, ct, kdf: { salt: vault.salt, iterations: vault.iterations, kekIv: vault.kekIv, wrappedKey: vault.wrappedKey } };
+}
+
+async function decryptState(rec, passphrase) {
+  const kek = await deriveKek(passphrase, rec.kdf.salt, rec.kdf.iterations);
+  const raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.kdf.kekIv }, kek, rec.kdf.wrappedKey);
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, key, rec.ct);
+  return { key, raw, vault: { salt: rec.kdf.salt, iterations: rec.kdf.iterations, kekIv: rec.kdf.kekIv, wrappedKey: rec.kdf.wrappedKey }, data: JSON.parse(new TextDecoder().decode(bytes)) };
+}
+
+let activePass = null;
+
+function validateState(obj) {
+  if (!obj || typeof obj !== 'object') throw new Error('not an object');
+  if (!Array.isArray(obj.keys)) obj.keys = [];
+  if (!obj.models || typeof obj.models !== 'object') obj.models = {};
+  if (!obj.chats || typeof obj.chats !== 'object') obj.chats = {};
+  obj.keys = obj.keys.filter(k => k && typeof k.id === 'string' && typeof k.name === 'string' && typeof k.key === 'string' && PROVIDERS[k.provider]);
+  Object.keys(obj.chats).forEach(id => {
+    const c = obj.chats[id];
+    if (!c || !Array.isArray(c.messages)) { delete obj.chats[id]; return; }
+    c.messages = c.messages.filter(m => m && typeof m.text === 'string' && (m.role === 'user' || m.role === 'assistant'));
+    c.messages.forEach(m => { if (!m.id) m.id = uid(); });
+  });
+  obj.v = SCHEMA;
+  return obj;
+}
+
+async function save() {
+  if (locked || !dataKey) return false;
+  clearTimeout(saveTimer);
+  return new Promise(resolve => {
+    saveTimer = setTimeout(async () => {
+      try {
+        const rec = await encryptState(state);
+        await idbSet(DB_KEY, rec);
+        resolve(true);
+      } catch (e) {
+        toast('Could not save: ' + (e.message || e), 5000);
+        resolve(false);
+      }
+    }, 220);
+  });
+}
+
+async function saveNow() {
+  if (locked || !dataKey) return false;
+  try { await idbSet(DB_KEY, await encryptState(state)); return true; }
+  catch (e) { toast('Could not save: ' + (e.message || e), 5000); return false; }
+}
+
+/* ---------------- destination validation ---------------- */
+
+function privateHost(host) {
+  const h = host.toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local')) return true;
+  if (/^10\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (/^169\.254\./.test(h)) return true;
+  return false;
+}
+
+function validateBase(raw, provider) {
+  const text = String(raw || '').trim();
+  if (!text) throw new Error('A base URL is required');
+  let u;
+  try { u = new URL(text); } catch (e) { throw new Error('That is not a full address. It must start with https://'); }
+  if (!u.protocol || !u.host) throw new Error('That is not a full address');
+  if (u.username || u.password) throw new Error('The address carries a username or password. Remove it and put the key in the key field.');
+  if (u.search) throw new Error('The address carries a query string. Give the plain base URL only.');
+  if (u.hash) throw new Error('The address carries a fragment. Give the plain base URL only.');
+  const warnings = [];
+  const priv = privateHost(u.hostname);
+  if (u.protocol !== 'https:' && !priv) throw new Error('Use the https address. On http your key would travel in clear text.');
+  if (u.protocol === 'http:') warnings.push('This is http, not https: the key and your messages travel unencrypted.');
+  if (priv) warnings.push('This is a local or private network address.');
+  const known = (KNOWN_HOSTS[provider] || []).includes(u.hostname.toLowerCase());
+  if (!known && provider !== 'custom' && provider !== 'openai') {
+    warnings.push('The address ' + u.hostname + ' is not a host this app knows for ' + (PROVIDERS[provider] ? PROVIDERS[provider].label : provider) + '.');
   }
+  return { url: u.origin + u.pathname.replace(/\/+$/, ''), origin: u.origin, host: u.host, warnings };
+}
+
+function baseOf(key) {
+  const b = validateBase(key.base || (PROVIDERS[key.provider] && PROVIDERS[key.provider].base), key.provider);
+  return b.url;
+}
+
+function sameOriginUrl(url, base) {
+  let target, b;
+  try { b = new URL(base); target = new URL(url, base); } catch (e) { throw new Error('Could not build the request address'); }
+  if (target.origin !== b.origin) throw new Error('Stopped: that address is not the provider you configured (' + b.origin + '). Nothing was sent.');
+  return target.toString();
+}
+
+function safeModelId(id) {
+  const s = String(id == null ? '' : id);
+  if (!s || s.length > 200) throw new Error('That model id is not usable');
+  if (s.includes('..') || s.includes('//') || s.startsWith('/') || s.includes('\\')) throw new Error('That model id is not a plain id');
+  if (!/^[A-Za-z0-9._:\/-]+$/.test(s)) throw new Error('That model id has characters the app will not send');
+  return s.split('/').map(encodeURIComponent).join('/');
+}
+
+function safeTaskId(id) {
+  const s = String(id == null ? '' : id);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(s)) throw new Error('The provider returned a task id the app will not use');
+  return s;
+}
+
+/* ---------------- requests ---------------- */
+
+function sleep(ms, signal) {
+  return new Promise((res, rej) => {
+    const t = setTimeout(res, ms);
+    if (signal) signal.addEventListener('abort', () => { clearTimeout(t); rej(domAbort()); }, { once: true });
+  });
+}
+
+function domAbort() { return new DOMException('Aborted', 'AbortError'); }
+
+async function apiFetch(url, opts, base, cfg) {
+  const safe = sameOriginUrl(url, base);
+  const o = Object.assign({}, opts, { redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
+  const ac = new AbortController();
+  const onAbort = () => ac.abort();
+  if (cfg && cfg.signal) {
+    if (cfg.signal.aborted) throw domAbort();
+    cfg.signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const connectMs = (cfg && cfg.connectMs) || CONNECT_TIMEOUT_MS;
+  let timer = setTimeout(() => ac.abort(new DOMException('Timed out connecting', 'TimeoutError')), connectMs);
+  try {
+    const res = await fetch(safe, Object.assign(o, { signal: ac.signal }));
+    clearTimeout(timer); timer = null;
+    return res;
+  } catch (e) {
+    if (e && e.name === 'TypeError') throw new Error('Could not reach ' + originOf(safe) + '. Check the base URL and the connection.');
+    if (e && e.name === 'TimeoutError') throw new Error('The provider did not answer within ' + Math.round(connectMs / 1000) + ' seconds.');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (cfg && cfg.signal) cfg.signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function readTextCapped(res, cap) {
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > cap) throw new Error('The provider sent more data than the app will read in one response.');
+  return new TextDecoder().decode(buf);
+}
+
+async function readJson(res, cap) {
+  const text = await readTextCapped(res, cap || MAX_JSON_BODY);
+  if (!text) return null;
+  try { return JSON.parse(text); } catch (e) { throw new Error('The provider sent something that is not JSON.'); }
+}
+
+function errorFrom(body, status, fallback) {
+  if (body && body.error) {
+    const e = body.error;
+    if (typeof e === 'string') return e;
+    if (e.message) return String(e.message);
+  }
+  if (body && body.message) return String(body.message);
+  return fallback || ('HTTP ' + status);
+}
+
+async function jfetch(url, opts, base, cfg) {
+  const res = await apiFetch(url, opts, base, cfg);
+  const body = await readJson(res);
+  if (!res.ok) throw new Error(errorFrom(body, res.status));
   return body;
 }
 
-async function sseStream(res, onEvent) {
+async function getWithRetry(url, opts, base, cfg) {
+  let last;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const res = await apiFetch(url, opts, base, cfg);
+      if (res.status === 429 || res.status >= 500) {
+        last = new Error('The provider answered HTTP ' + res.status + '.');
+        if (i < 2) { await sleep(600 * Math.pow(2, i) + Math.random() * 300, cfg && cfg.signal); continue; }
+        throw last;
+      }
+      const body = await readJson(res);
+      if (!res.ok) throw new Error(errorFrom(body, res.status));
+      return body;
+    } catch (e) {
+      last = e;
+      if (e.name === 'AbortError') throw e;
+      if (i < 2) { await sleep(600 * Math.pow(2, i) + Math.random() * 300, cfg && cfg.signal); continue; }
+      throw e;
+    }
+  }
+  throw last;
+}
+
+/* ---------------- SSE ---------------- */
+
+async function sseStream(res, onEvent, cfg) {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('application/json')) {
+    const body = await readJson(res);
+    onEvent({ __whole: body });
+    return;
+  }
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = '';
+  const idleMs = (cfg && cfg.idleMs) || IDLE_TIMEOUT_MS;
+  const signal = cfg && cfg.signal;
+
+  const readWithIdle = () => new Promise((resolve, reject) => {
+    let done = false;
+    const t = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { reader.cancel(); } catch (e) {}
+      reject(new Error('The stream went quiet for ' + Math.round(idleMs / 1000) + ' seconds and was stopped.'));
+    }, idleMs);
+    const onAb = () => {
+      if (done) return;
+      done = true; clearTimeout(t);
+      try { reader.cancel(); } catch (e) {}
+      reject(domAbort());
+    };
+    if (signal) signal.addEventListener('abort', onAb, { once: true });
+    reader.read().then(r => {
+      if (done) return;
+      done = true; clearTimeout(t);
+      if (signal) signal.removeEventListener('abort', onAb);
+      resolve(r);
+    }, e => { if (done) return; done = true; clearTimeout(t); reject(e); });
+  });
+
+  const dispatch = chunk => {
+    for (const line of chunk.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      try { onEvent(JSON.parse(data)); } catch (e) { /* keep-alive or partial frame */ }
+    }
+  };
+
   while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
+    const r = await readWithIdle();
+    if (r.done) break;
+    buf += dec.decode(r.value, { stream: true }).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     let idx;
     while ((idx = buf.indexOf('\n\n')) >= 0) {
-      const chunk = buf.slice(0, idx);
+      dispatch(buf.slice(0, idx));
       buf = buf.slice(idx + 2);
-      for (const line of chunk.split('\n')) {
-        if (line.startsWith('data:')) {
-          const data = line.slice(5).trim();
-          if (data && data !== '[DONE]') {
-            try { onEvent(JSON.parse(data)); } catch (e) { /* keep-alive or partial */ }
-          }
-        }
-      }
     }
   }
+  buf += dec.decode();
+  if (buf.trim()) dispatch(buf.replace(/\r\n/g, '\n'));
 }
 
 /* ---------------- discovery ---------------- */
@@ -251,99 +524,109 @@ function guessKind(id) {
   return 'chat';
 }
 
-async function discoverOpenAI(key) {
-  const base = (key.base || PROVIDERS.openai.base).replace(/\/+$/, '');
-  const body = await jfetch(base + '/models', { headers: { Authorization: 'Bearer ' + key.key } });
-  const list = (body.data || body.models || body || []);
-  return list.filter(m => m && (m.id || m.name)).map(m => {
+function normModels(rows, mapper) {
+  const out = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (out.length >= MAX_MODELS_PER_KEY) break;
+    let m;
+    try { m = mapper(row); } catch (e) { continue; }
+    if (!m || !m.id || typeof m.id !== 'string') continue;
+    const id = m.id.slice(0, 200);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name: String(m.name || id).slice(0, 120), kind: safeKind(m.kind) });
+  }
+  return out;
+}
+
+async function discoverOpenAI(key, cfg) {
+  const base = baseOf(key);
+  const body = await getWithRetry(base + '/models', { headers: { Authorization: 'Bearer ' + key.key } }, base, cfg);
+  const list = Array.isArray(body) ? body : (body && (body.data || body.models)) || [];
+  return normModels(Array.isArray(list) ? list : [], m => {
     const id = m.id || m.name;
     let kind = guessKind(id);
-    if (m.architecture && m.architecture.output_modalities && m.architecture.output_modalities.length) {
-      const out = m.architecture.output_modalities;
-      if (out.includes('video')) kind = 'video';
-      else if (out.includes('image')) kind = 'image';
-      else kind = 'chat';
+    const arch = m.architecture;
+    if (arch && Array.isArray(arch.output_modalities) && arch.output_modalities.length) {
+      const out = arch.output_modalities;
+      kind = out.includes('video') ? 'video' : out.includes('image') ? 'image' : out.includes('audio') ? 'audio' : 'chat';
     }
     return { id, name: m.name && m.name !== id ? m.name : id, kind };
   });
 }
 
-async function discoverGemini(key) {
-  const base = (key.base || PROVIDERS.gemini.base).replace(/\/+$/, '');
-  let out = [], page = '';
+async function discoverGemini(key, cfg) {
+  const base = baseOf(key);
+  const rows = [];
+  let page = '';
   for (let i = 0; i < 4; i++) {
     const url = base + '/models?pageSize=200' + (page ? '&pageToken=' + encodeURIComponent(page) : '');
-    const body = await jfetch(url, { headers: { 'x-goog-api-key': key.key } });
-    (body.models || []).forEach(m => {
-      const id = String(m.name || '').replace(/^models\//, '');
-      const methods = m.supportedGenerationMethods || [];
-      let kind = 'chat';
-      if (methods.includes('predictLongRunning') || /veo|omni-1|video/.test(id)) kind = 'video';
-      else if (/-image|imagen|image-preview/.test(id)) kind = 'image';
-      else if (!methods.includes('generateContent')) kind = 'other';
-      out.push({ id, name: m.displayName || id, kind });
-    });
-    page = body.nextPageToken || '';
-    if (!page) break;
+    const body = await getWithRetry(url, { headers: { 'x-goog-api-key': key.key } }, base, cfg);
+    (Array.isArray(body && body.models) ? body.models : []).forEach(m => rows.push(m));
+    page = body && body.nextPageToken;
+    if (!page || rows.length >= MAX_MODELS_PER_KEY) break;
   }
-  return out;
+  return normModels(rows, m => {
+    const id = String(m.name || '').replace(/^models\//, '');
+    const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+    let kind = 'chat';
+    if (methods.includes('predictLongRunning') || /veo|omni-1|video/.test(id)) kind = 'video';
+    else if (/-image|imagen|image-preview/.test(id)) kind = 'image';
+    else if (!methods.includes('generateContent')) kind = 'other';
+    return { id, name: m.displayName || id, kind };
+  });
 }
 
-async function discoverAnthropic(key) {
-  const base = (key.base || PROVIDERS.anthropic.base).replace(/\/+$/, '');
-  const body = await jfetch(base + '/v1/models?limit=100', {
+async function discoverAnthropic(key, cfg) {
+  const base = baseOf(key);
+  const body = await getWithRetry(base + '/v1/models?limit=100', {
     headers: {
       'x-api-key': key.key,
       'anthropic-version': '2026-10-21',
       'anthropic-dangerous-direct-browser-access': 'true'
     }
-  });
-  return (body.data || []).map(m => ({ id: m.id, name: m.display_name || m.id, kind: 'chat' }));
+  }, base, cfg);
+  return normModels(Array.isArray(body && body.data) ? body.data : [], m => ({ id: m.id, name: m.display_name || m.id, kind: 'chat' }));
 }
 
-async function discoverByteplus(key) {
-  const base = (key.base || PROVIDERS.byteplus.base).replace(/\/+$/, '');
-  const body = await jfetch(base + '/models', { headers: { Authorization: 'Bearer ' + key.key } });
-  return (body.data || []).map(m => {
+async function discoverByteplus(key, cfg) {
+  const base = baseOf(key);
+  const body = await getWithRetry(base + '/models', { headers: { Authorization: 'Bearer ' + key.key } }, base, cfg);
+  return normModels(Array.isArray(body && body.data) ? body.data : [], m => {
     const d = String(m.domain || '').toLowerCase();
-    let kind = 'chat';
-    if (d.includes('video')) kind = 'video';
-    else if (d.includes('image')) kind = 'image';
-    else if (d.includes('audio')) kind = 'audio';
-    else if (d.includes('embedding') || d.includes('3d')) kind = 'other';
+    const kind = d.includes('video') ? 'video' : d.includes('image') ? 'image' : d.includes('audio') ? 'audio'
+      : (d.includes('embedding') || d.includes('3d')) ? 'other' : 'chat';
     return { id: m.id || m.name, name: m.name || m.id, kind };
   });
 }
 
-async function discoverWaveSpeed(key) {
-  const base = (key.base || PROVIDERS.wavespeed.base).replace(/\/+$/, '');
-  const body = await jfetch(base + '/models', { headers: { Authorization: 'Bearer ' + key.key } });
-  return (body.data || []).map(m => {
+async function discoverWaveSpeed(key, cfg) {
+  const base = baseOf(key);
+  const body = await getWithRetry(base + '/models', { headers: { Authorization: 'Bearer ' + key.key } }, base, cfg);
+  return normModels(Array.isArray(body && body.data) ? body.data : [], m => {
     const t = String(m.type || '').toLowerCase();
-    let kind = 'chat';
-    if (t.includes('video')) kind = 'video';
-    else if (t.includes('image')) kind = 'image';
-    else if (t.includes('audio')) kind = 'audio';
-    return { id: m.model_id || m.name, name: m.model_id || m.name, kind, price: m.base_price };
+    const kind = t.includes('video') ? 'video' : t.includes('image') ? 'image' : t.includes('audio') ? 'audio' : 'chat';
+    return { id: m.model_id || m.name, name: m.model_id || m.name, kind };
   });
 }
 
-async function discoverRunware(key) {
-  const base = (key.base || PROVIDERS.runware.base).replace(/\/+$/, '');
-  const body = await jfetch(base, {
+async function discoverRunware(key, cfg) {
+  const base = baseOf(key);
+  const res = await apiFetch(base, {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + key.key, 'Content-Type': 'application/json' },
     body: JSON.stringify([{ taskType: 'modelSearch', taskUUID: uuid(), limit: 100, offset: 0 }])
-  });
-  const rows = body.data || body.results || [];
-  return rows.map(m => {
+  }, base, cfg);
+  const body = await readJson(res);
+  if (!res.ok) throw new Error(errorFrom(body, res.status));
+  const rows = Array.isArray(body && body.data) ? body.data : [];
+  return normModels(rows, m => {
     const id = m.air || m.model || m.id;
     const cat = String(m.category || m.type || '').toLowerCase();
-    let kind = 'image';
-    if (cat.includes('video')) kind = 'video';
-    else if (cat.includes('text') || cat.includes('llm')) kind = 'chat';
+    const kind = cat.includes('video') ? 'video' : (cat.includes('text') || cat.includes('llm')) ? 'chat' : 'image';
     return { id, name: m.name || id, kind };
-  }).filter(m => m.id);
+  });
 }
 
 async function discoverNone() { return []; }
@@ -353,20 +636,20 @@ async function loadModels(key, quiet) {
   key.error = '';
   renderKeys();
   try {
-    const list = await PROVIDERS[key.provider].discover(key);
+    const list = await PROVIDERS[key.provider].discover(key, {});
     state.models[key.id] = { ts: Date.now(), list };
     key.status = 'live';
     key.count = list.length;
   } catch (e) {
     key.status = 'error';
-    key.error = e.message || String(e);
+    key.error = (e.message || String(e)).slice(0, 200);
     state.models[key.id] = state.models[key.id] || { ts: 0, list: [] };
   }
-  save();
+  await save();
   renderKeys();
   renderModels();
   if (!quiet && key.status === 'live') toast(key.count + ' models from ' + key.name);
-  if (!quiet && key.status === 'error') toast('Could not list: ' + key.error, 4200);
+  if (!quiet && key.status === 'error') toast('Could not list: ' + key.error, 5200);
 }
 
 /* ---------------- chat ---------------- */
@@ -385,82 +668,90 @@ function geminiParts(m) {
   const parts = [];
   if (m.text) parts.push({ text: m.text });
   (m.atts || []).forEach(a => {
-    if (a.kind === 'image') parts.push({ inline_data: { mime_type: a.mime, data: a.b64 } });
-    else if (a.kind === 'audio') parts.push({ inline_data: { mime_type: a.mime, data: a.b64 } });
+    if (a.kind === 'image' || a.kind === 'audio') parts.push({ inline_data: { mime_type: a.mime, data: a.b64 } });
     else if (a.kind === 'text') parts.push({ text: '\n\n[file ' + a.name + ']\n' + a.text });
   });
   return parts.length ? parts : [{ text: '' }];
 }
 
+function contentText(content) {
+  if (!content) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(p => (typeof p === 'string' ? p : (p && p.text) || '')).join('');
+  return '';
+}
+
+function openaiDelta(ev) {
+  if (ev.__whole) {
+    const ch = ev.__whole.choices && ev.__whole.choices[0];
+    const content = ch && ((ch.message && ch.message.content) || ch.text);
+    return contentText(content);
+  }
+  const ch = ev.choices && ev.choices[0];
+  if (!ch) return '';
+  const d = ch.delta || ch.message;
+  return contentText(d && d.content);
+}
+
 async function chatOpenAI(key, model, msgs, onDelta, signal) {
-  const base = (key.base || PROVIDERS.openai.base).replace(/\/+$/, '');
-  const body = {
-    model,
-    stream: true,
-    messages: msgs.map(m => ({ role: m.role, content: buildOpenAIContent(m) }))
-  };
-  const res = await fetch(base + '/chat/completions', {
+  const base = baseOf(key);
+  const body = { model, stream: true, messages: msgs.map(m => ({ role: m.role, content: buildOpenAIContent(m) })) };
+  const res = await apiFetch(base + '/chat/completions', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + key.key, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal
-  });
-  if (!res.ok) {
-    const t = await res.text();
-    let msg = 'HTTP ' + res.status;
-    try { const j = JSON.parse(t); msg = (j.error && (j.error.message || j.error)) || j.message || msg; } catch (e) { msg = t.slice(0, 300) || msg; }
-    throw new Error(msg);
-  }
-  await sseStream(res, ev => {
-    const ch = ev.choices && ev.choices[0];
-    const d = ch && (ch.delta || ch.message);
-    if (d && d.content) onDelta(typeof d.content === 'string' ? d.content : '');
-    else if (ch && ch.text) onDelta(ch.text);
-  });
+  }, base, { signal });
+  if (!res.ok) throw new Error(errorFrom(await readJson(res).catch(() => null), res.status));
+  await sseStream(res, ev => { const t = openaiDelta(ev); if (t) onDelta(t); }, { signal });
 }
 
 async function chatGemini(key, model, msgs, onDelta, signal) {
-  const base = (key.base || PROVIDERS.gemini.base).replace(/\/+$/, '');
-  const body = {
-    contents: msgs.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: geminiParts(m) }))
-  };
-  const res = await fetch(base + '/models/' + encodeURIComponent(model) + ':streamGenerateContent?alt=sse', {
+  const base = baseOf(key);
+  const body = { contents: msgs.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: geminiParts(m) })) };
+  const res = await apiFetch(base + '/models/' + safeModelId(model) + ':streamGenerateContent?alt=sse', {
     method: 'POST',
     headers: { 'x-goog-api-key': key.key, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal
-  });
-  if (!res.ok) {
-    const t = await res.text();
-    let msg = 'HTTP ' + res.status;
-    try { const j = JSON.parse(t); msg = (j.error && j.error.message) || msg; } catch (e) { msg = t.slice(0, 300) || msg; }
-    throw new Error(msg);
-  }
+  }, base, { signal });
+  if (!res.ok) throw new Error(errorFrom(await readJson(res).catch(() => null), res.status));
+  let blocked = '';
   await sseStream(res, ev => {
+    if (ev.__whole) {
+      const w = ev.__whole;
+      if (w.promptFeedback && w.promptFeedback.blockReason) blocked = 'Gemini blocked this prompt: ' + w.promptFeedback.blockReason;
+      const c = w.candidates && w.candidates[0];
+      if (c) {
+        if (c.finishReason && c.finishReason !== 'STOP' && c.finishReason !== 'MAX_TOKENS' && !c.content) blocked = 'Gemini stopped: ' + c.finishReason;
+        (c.content && c.content.parts || []).forEach(p => { if (p.text) onDelta(p.text); });
+      }
+      return;
+    }
+    if (ev.promptFeedback && ev.promptFeedback.blockReason) { blocked = 'Gemini blocked this prompt: ' + ev.promptFeedback.blockReason; return; }
     const c = ev.candidates && ev.candidates[0];
     if (!c) return;
     (c.content && c.content.parts || []).forEach(p => { if (p.text) onDelta(p.text); });
-  });
+  }, { signal });
+  if (blocked) throw new Error(blocked);
 }
 
 async function chatAnthropic(key, model, msgs, onDelta, signal) {
-  const base = (key.base || PROVIDERS.anthropic.base).replace(/\/+$/, '');
+  const base = baseOf(key);
   const body = {
-    model,
-    max_tokens: 4096,
-    stream: true,
-    messages: msgs.map(m => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: (m.atts || []).filter(a => a.kind === 'image').length
-        ? [{ type: 'text', text: m.text || '' }].concat(
-            (m.atts || []).filter(a => a.kind === 'image').map(a => ({
-              type: 'image',
-              source: { type: 'base64', media_type: a.mime, data: a.b64 }
-            })))
-        : (m.text || '')
-    }))
+    model, max_tokens: 4096, stream: true,
+    messages: msgs.map(m => {
+      const imgs = (m.atts || []).filter(a => a.kind === 'image');
+      if (!imgs.length) return { role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text || '' };
+      return {
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: [{ type: 'text', text: m.text || '' }].concat(imgs.map(a => ({
+          type: 'image', source: { type: 'base64', media_type: a.mime, data: a.b64 }
+        })))
+      };
+    })
   };
-  const res = await fetch(base + '/v1/messages', {
+  const res = await apiFetch(base + '/v1/messages', {
     method: 'POST',
     headers: {
       'x-api-key': key.key,
@@ -470,254 +761,373 @@ async function chatAnthropic(key, model, msgs, onDelta, signal) {
     },
     body: JSON.stringify(body),
     signal
-  });
-  if (!res.ok) {
-    const t = await res.text();
-    let msg = 'HTTP ' + res.status;
-    try { const j = JSON.parse(t); msg = (j.error && j.error.message) || msg; } catch (e) { msg = t.slice(0, 300) || msg; }
-    throw new Error(msg);
-  }
+  }, base, { signal });
+  if (!res.ok) throw new Error(errorFrom(await readJson(res).catch(() => null), res.status));
+  let midError = '';
   await sseStream(res, ev => {
-    if (ev.type === 'content_block_delta' && ev.delta && ev.delta.text) onDelta(ev.delta.text);
-  });
+    if (ev.__whole) {
+      (ev.__whole.content || []).forEach(b => { if (b.type === 'text' && b.text) onDelta(b.text); });
+      return;
+    }
+    if (ev.type === 'error') { midError = (ev.error && ev.error.message) || 'the stream reported an error'; return; }
+    if (ev.type === 'content_block_delta' && ev.delta && typeof ev.delta.text === 'string') onDelta(ev.delta.text);
+  }, { signal });
+  if (midError) throw new Error('Anthropic stopped mid-reply: ' + midError);
 }
 
-/* image + video jobs: these return a link, not a chat reply */
+/* ---------------- image and video jobs ---------------- */
+
+function setMediaJob(job) { state.mediaJob = job; save(); }
+
+async function pollUntil(fetchStep, signal, onStatus, label) {
+  for (let i = 0; i < 140; i++) {
+    await sleep(3000, signal);
+    onStatus && onStatus('working... ' + Math.round((i + 1) * 3) + 's');
+    const r = await fetchStep(signal);
+    if (r && r.done) return r.value;
+    if (r && r.failed) throw new Error(label + ' ' + r.failed);
+  }
+  throw new Error('Timed out waiting for ' + label);
+}
+
 async function chatTask(key, model, msgs, onDelta, signal, onStatus, kind) {
   const last = msgs[msgs.length - 1];
   const prompt = (last && last.text) || '';
   kind = kind || 'video';
+  const base = baseOf(key);
 
   if (key.provider === 'wavespeed') {
-    const base = (key.base || PROVIDERS.wavespeed.base).replace(/\/+$/, '');
-    const sub = await jfetch(base + '/' + model, {
+    const sub = await jfetch(base + '/' + safeModelId(model), {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + key.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, size: kind === 'video' ? '720*1280' : '1024*1024' }),
-      signal
-    });
-    const id = sub.data && (sub.data.id || sub.data.taskId);
-    if (!id) throw new Error('No task id in the response');
-    const url = (sub.data.urls && sub.data.urls.get) || (base + '/predictions/' + id + '/result');
-    for (let i = 0; i < 140; i++) {
-      await wait(3000, signal);
-      onStatus && onStatus('working… ' + Math.round((i + 1) * 3) + 's');
-      const r = await jfetch(url, { headers: { Authorization: 'Bearer ' + key.key }, signal });
-      const d = r.data || {};
-      if (d.status === 'completed') {
-        const out = (d.outputs || [])[0];
-        if (!out) throw new Error('Finished with no output');
-        onDelta(out);
-        return;
-      }
-      if (['failed', 'cancelled', 'timeout', 'deleted'].includes(d.status)) {
-        throw new Error('Task ' + d.status + (d.error ? ': ' + d.error : ''));
-      }
-    }
-    throw new Error('Timed out waiting for the task');
+      body: JSON.stringify({ prompt, size: kind === 'video' ? '720*1280' : '1024*1024' })
+    }, base, { signal });
+    const id = safeTaskId(sub && sub.data && (sub.data.id || sub.data.taskId));
+    setMediaJob({ convId: state.active.convId, keyId: key.id, provider: 'wavespeed', model, kind, taskId: id, origin: originOf(base), startedAt: Date.now() });
+    const url = base + '/predictions/' + encodeURIComponent(id) + '/result';
+    const out = await pollUntil(async s => {
+      const r = await getWithRetry(url, { headers: { Authorization: 'Bearer ' + key.key } }, base, { signal: s });
+      const d = (r && r.data) || {};
+      if (d.status === 'completed') return { done: true, value: (d.outputs || [])[0] };
+      if (['failed', 'cancelled', 'timeout', 'deleted'].includes(d.status)) return { failed: d.status + (d.error ? ': ' + d.error : '') };
+      return {};
+    }, signal, onStatus, 'the task');
+    setMediaJob(null);
+    if (!out) throw new Error('Finished with no output');
+    onDelta(String(out));
+    return;
   }
 
   if (key.provider === 'runware') {
-    const base = (key.base || PROVIDERS.runware.base).replace(/\/+$/, '');
     const task = {
       taskType: kind === 'video' ? 'videoInference' : 'imageInference',
       taskUUID: uuid(),
-      model,
+      model: safeModelId(model),
       positivePrompt: prompt,
       numberResults: 1,
       outputFormat: kind === 'video' ? 'MP4' : 'WEBP',
       width: 1024,
       height: kind === 'video' ? 576 : 1024
     };
-    onStatus && onStatus('working…');
+    onStatus && onStatus('working...');
     const r = await jfetch(base, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + key.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify([task]),
-      signal
-    });
-    const d = (r.data && r.data[0]) || {};
-    const out = d.videoURL || d.imageURL || d.imageURLs || (d.videoURLs && d.videoURLs[0]);
+      body: JSON.stringify([task])
+    }, base, { signal });
+    const d = (r && r.data && r.data[0]) || {};
+    const out = d.videoURL || d.imageURL || (d.imageURLs && d.imageURLs[0]) || (d.videoURLs && d.videoURLs[0]);
     if (!out) throw new Error('No output URL in the response');
     onDelta(String(out));
     return;
   }
 
   if (key.provider === 'gemini') {
-    const base = (key.base || PROVIDERS.gemini.base).replace(/\/+$/, '');
-    const sub = await jfetch(base + '/models/' + encodeURIComponent(model) + ':predictLongRunning', {
+    const sub = await jfetch(base + '/models/' + safeModelId(model) + ':predictLongRunning', {
       method: 'POST',
       headers: { 'x-goog-api-key': key.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ instances: [{ prompt }], parameters: { aspectRatio: '9:16', sampleCount: 1 } }),
-      signal
-    });
-    const name = sub.name;
-    if (!name) throw new Error('No operation name in the response');
-    for (let i = 0; i < 140; i++) {
-      await wait(4000, signal);
-      onStatus && onStatus('working… ' + Math.round((i + 1) * 4) + 's');
-      const r = await jfetch(base + '/' + name, { headers: { 'x-goog-api-key': key.key }, signal });
-      if (r.done) {
+      body: JSON.stringify({ instances: [{ prompt }], parameters: { aspectRatio: '9:16', sampleCount: 1 } })
+    }, base, { signal });
+    const name = safeModelId(sub && sub.name);
+    setMediaJob({ convId: state.active.convId, keyId: key.id, provider: 'gemini', model, kind, taskId: name, origin: originOf(base), startedAt: Date.now() });
+    const out = await pollUntil(async s => {
+      const r = await getWithRetry(base + '/' + name, { headers: { 'x-goog-api-key': key.key } }, base, { signal: s });
+      if (r && r.done) {
         const resp = r.response || {};
-        const sample = ((resp.generateVideoResponse || {}).generatedSamples || (resp.predictions || []))[0] || {};
-        const uri = (sample.video && sample.video.uri) || sample.videoUri || sample.uri;
-        if (!uri) throw new Error('Finished with no video link');
-        onDelta(uri);
-        return;
+        const sample = ((resp.generateVideoResponse || {}).generatedSamples || resp.predictions || [])[0] || {};
+        return { done: true, value: (sample.video && sample.video.uri) || sample.videoUri || sample.uri };
       }
-    }
-    throw new Error('Timed out waiting for the video');
+      return {};
+    }, signal, onStatus, 'the video');
+    setMediaJob(null);
+    if (!out) throw new Error('Finished with no video link');
+    onDelta(String(out));
+    return;
   }
 
   if (key.provider === 'byteplus') {
-    const base = (key.base || PROVIDERS.byteplus.base).replace(/\/+$/, '');
     const sub = await jfetch(base + '/contents/generations/tasks', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + key.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, content: [{ type: 'text', text: prompt }] }),
-      signal
-    });
-    const id = sub.id;
-    if (!id) throw new Error('No task id in the response');
-    for (let i = 0; i < 140; i++) {
-      await wait(4000, signal);
-      onStatus && onStatus('working… ' + Math.round((i + 1) * 4) + 's');
-      const r = await jfetch(base + '/contents/generations/tasks/' + id, { headers: { Authorization: 'Bearer ' + key.key }, signal });
-      if (r.status === 'succeeded') {
-        const url = r.content && r.content.video_url;
-        if (!url) throw new Error('Finished with no video link');
-        onDelta(url);
-        return;
-      }
-      if (r.status === 'failed') throw new Error('Task failed' + (r.error ? ': ' + (r.error.message || r.error) : ''));
-    }
-    throw new Error('Timed out waiting for the video');
+      body: JSON.stringify({ model: safeModelId(model), content: [{ type: 'text', text: prompt }] })
+    }, base, { signal });
+    const id = safeTaskId(sub && sub.id);
+    setMediaJob({ convId: state.active.convId, keyId: key.id, provider: 'byteplus', model, kind, taskId: id, origin: originOf(base), startedAt: Date.now() });
+    const out = await pollUntil(async s => {
+      const r = await getWithRetry(base + '/contents/generations/tasks/' + encodeURIComponent(id), { headers: { Authorization: 'Bearer ' + key.key } }, base, { signal: s });
+      if (r && r.status === 'succeeded') return { done: true, value: r.content && r.content.video_url };
+      if (r && r.status === 'failed') return { failed: (r.error && (r.error.message || r.error)) || 'with an error' };
+      return {};
+    }, signal, onStatus, 'the video');
+    setMediaJob(null);
+    if (!out) throw new Error('Finished with no video link');
+    onDelta(String(out));
+    return;
   }
 
   throw new Error('This provider needs a model id typed by hand before it can generate');
 }
 
-function wait(ms, signal) {
-  return new Promise((res, rej) => {
-    const t = setTimeout(res, ms);
-    if (signal) signal.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('Aborted', 'AbortError')); }, { once: true });
-  });
+async function resumeJob(conv, replyMsg) {
+  const job = state.mediaJob;
+  if (!job || job.convId !== state.active.convId) return false;
+  const key = keyById(job.keyId);
+  if (!key) { setMediaJob(null); return false; }
+  const base = baseOf(key);
+  if (originOf(base) !== job.origin) { setMediaJob(null); throw new Error('The base URL for this key changed, so the old job cannot be collected.'); }
+  replyMsg.status = 'resuming the job started at ' + new Date(job.startedAt).toLocaleTimeString();
+  renderChat();
+  const onStatus = s => { replyMsg.status = s; renderChat(); };
+  let out;
+  if (job.provider === 'wavespeed') {
+    const url = base + '/predictions/' + encodeURIComponent(safeTaskId(job.taskId)) + '/result';
+    out = await pollUntil(async s => {
+      const r = await getWithRetry(url, { headers: { Authorization: 'Bearer ' + key.key } }, base, { signal: s });
+      const d = (r && r.data) || {};
+      if (d.status === 'completed') return { done: true, value: (d.outputs || [])[0] };
+      if (['failed', 'cancelled', 'timeout', 'deleted'].includes(d.status)) return { failed: d.status };
+      return {};
+    }, null, onStatus, 'the task');
+  } else if (job.provider === 'gemini') {
+    const name = safeModelId(job.taskId);
+    out = await pollUntil(async s => {
+      const r = await getWithRetry(base + '/' + name, { headers: { 'x-goog-api-key': key.key } }, base, { signal: s });
+      if (r && r.done) {
+        const resp = r.response || {};
+        const sample = ((resp.generateVideoResponse || {}).generatedSamples || resp.predictions || [])[0] || {};
+        return { done: true, value: (sample.video && sample.video.uri) || sample.uri };
+      }
+      return {};
+    }, null, onStatus, 'the video');
+  } else if (job.provider === 'byteplus') {
+    out = await pollUntil(async s => {
+      const r = await getWithRetry(base + '/contents/generations/tasks/' + encodeURIComponent(safeTaskId(job.taskId)), { headers: { Authorization: 'Bearer ' + key.key } }, base, { signal: s });
+      if (r && r.status === 'succeeded') return { done: true, value: r.content && r.content.video_url };
+      if (r && r.status === 'failed') return { failed: 'failed' };
+      return {};
+    }, null, onStatus, 'the video');
+  } else {
+    setMediaJob(null);
+    return false;
+  }
+  setMediaJob(null);
+  replyMsg.status = '';
+  replyMsg.text = out ? String(out) : 'Finished with no output';
+  await save();
+  renderChat();
+  return true;
 }
 
 /* ---------------- rendering ---------------- */
 
+let showAll = {};        // keyId -> bool, for the tile cap
+let renderQueued = false;
+
+function scheduleRender(fn) {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => { renderQueued = false; try { fn(); } catch (e) { console.error(e); } });
+}
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
 function renderKeys() {
   const list = $('#keyList');
-  const empty = $('#keysEmpty');
-  list.innerHTML = '';
-  empty.hidden = state.keys.length > 0;
+  list.textContent = '';
+  $('#keysEmpty').hidden = state.keys.length > 0;
+  $('#tbSub').textContent = state.keys.length ? state.keys.length + (state.keys.length === 1 ? ' key' : ' keys') : '';
+
   state.keys.forEach(k => {
     const h = hueOf(k.name + k.provider);
     const models = (state.models[k.id] && state.models[k.id].list) || [];
-    const status = k.status === 'live'
-      ? models.length + ' models'
-      : k.status === 'loading'
-        ? 'loading models...'
-        : k.status === 'error'
-          ? 'could not load'
-          : 'not loaded';
-    const el = document.createElement('div');
-    el.className = 'keycard';
-    el.innerHTML = `
-      <div class="kc-dot" style="background:linear-gradient(135deg,hsl(${h} 78% 63%),hsl(${(h + 38) % 360} 72% 47%))">${esc(initials(k.name))}</div>
-      <div class="kc-body">
-        <div class="kc-name">${esc(k.name)}</div>
-        <div class="kc-meta">${esc(status)} · ${esc(shortLabel(k))}</div>
-      </div>
-      <button class="kc-act" data-edit="${k.id}" aria-label="Edit">
-        <svg viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16v4z"/></svg>
-      </button>
-      <button class="kc-act" data-del="${k.id}" aria-label="Delete">
-        <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>
-      </button>`;
-    el.addEventListener('click', ev => {
-      if (ev.target.closest('[data-edit]')) { openSheet(k.id); return; }
-      if (ev.target.closest('[data-del]')) { deleteKey(k.id); return; }
+    const status = k.status === 'live' ? models.length + ' models'
+      : k.status === 'loading' ? 'loading models...'
+      : k.status === 'error' ? 'could not load' : 'not loaded';
+
+    const card = el('div', 'keycard');
+    const dot = el('div', 'kc-dot', initials(k.name));
+    dot.style.background = 'linear-gradient(135deg,hsl(' + h + ' 78% 63%),hsl(' + ((h + 38) % 360) + ' 72% 47%))';
+    const body = el('div', 'kc-body');
+    body.appendChild(el('div', 'kc-name', k.name));
+    body.appendChild(el('div', 'kc-meta', status + ' \u00b7 ' + shortLabel(k)));
+    const edit = el('button', 'kc-act');
+    edit.setAttribute('aria-label', 'Edit');
+    edit.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16v4z"/></svg>';
+    const del = el('button', 'kc-act');
+    del.setAttribute('aria-label', 'Delete');
+    del.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>';
+    card.append(dot, body, edit, del);
+    card.addEventListener('click', ev => {
+      if (ev.target.closest('button') === edit) { openSheet(k.id); return; }
+      if (ev.target.closest('button') === del) { deleteKey(k.id); return; }
       setTab('models');
     });
-    list.appendChild(el);
+    list.appendChild(card);
   });
 }
 
 function renderModels() {
   const wrap = $('#modelGroups');
   const q = ($('#modelSearch').value || '').trim().toLowerCase();
-  wrap.innerHTML = '';
+  const frag = document.createDocumentFragment();
   let total = 0;
 
   state.keys.forEach(k => {
     const entry = state.models[k.id] || { list: [] };
     const models = entry.list.filter(m => !q || m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q));
     if (q && !models.length) return;
-
     total += models.length;
-    const g = document.createElement('div');
-    g.className = 'mgroup';
 
-    const head = document.createElement('div');
-    head.className = 'mgroup-head';
-    head.innerHTML = `<span class="mgroup-dot" style="background:hsl(${hueOf(k.name + k.provider)} 75% 60%)"></span>
-      <span class="mgroup-name">${esc(k.name)}</span>
-      <span class="mgroup-count">${models.length || ''}</span>
-      <button class="mgroup-add" aria-label="Add a model by hand">+</button>`;
-    head.querySelector('.mgroup-add').addEventListener('click', () => addManualModel(k.id));
-    g.appendChild(head);
+    const group = el('div', 'mgroup');
+    const head = el('div', 'mgroup-head');
+    const dot = el('span', 'mgroup-dot');
+    dot.style.background = 'hsl(' + hueOf(k.name + k.provider) + ' 75% 60%)';
+    head.appendChild(dot);
+    head.appendChild(el('span', 'mgroup-name', k.name));
+    head.appendChild(el('span', 'mgroup-count', models.length ? String(models.length) : ''));
+    const addBtn = el('button', 'mgroup-add', '+');
+    addBtn.setAttribute('aria-label', 'Add a model by hand');
+    addBtn.addEventListener('click', () => addManualModel(k.id));
+    head.appendChild(addBtn);
+    group.appendChild(head);
 
     if (!models.length && k.status === 'loading') {
-      const p = document.createElement('div');
-      p.className = 'mgroup-err';
+      const p = el('div', 'mgroup-err');
       p.innerHTML = '<span class="spin"></span> Asking the provider what this key reaches...';
-      g.appendChild(p);
-      wrap.appendChild(g);
+      group.appendChild(p);
+      frag.appendChild(group);
       return;
     }
     if (!models.length && k.status === 'error') {
-      const p = document.createElement('div');
-      p.className = 'mgroup-err';
-      p.textContent = k.error || 'No models returned';
-      g.appendChild(p);
+      group.appendChild(el('div', 'mgroup-err', k.error || 'No models returned'));
     }
 
-    const grid = document.createElement('div');
-    grid.className = 'grid';
-    models.forEach(m => {
-      const b = document.createElement('button');
-      b.className = 'tile';
-      b.innerHTML = `<span class="tile-icon">${iconSVG(m.id, m.name)}</span>
-        <span class="tile-name">${esc(m.name)}</span>
-        <span class="tile-tags"><span class="tag ${m.kind}">${esc(m.kind)}</span></span>`;
-      b.addEventListener('click', () => openChat(k.id, m));
-      grid.appendChild(b);
-    });
-
+    const grid = el('div', 'grid');
+    const cap = showAll[k.id] ? models.length : Math.min(models.length, TILES_PER_GROUP);
+    for (let i = 0; i < cap; i++) {
+      const m = models[i];
+      const tile = el('button', 'tile');
+      const icon = el('span', 'tile-icon');
+      icon.innerHTML = iconSVG(m.id, m.name);
+      tile.appendChild(icon);
+      tile.appendChild(el('span', 'tile-name', m.name));
+      const tags = el('span', 'tile-tags');
+      tags.appendChild(el('span', 'tag ' + safeKind(m.kind), safeKind(m.kind)));
+      tile.appendChild(tags);
+      tile.addEventListener('click', () => openChat(k.id, m));
+      grid.appendChild(tile);
+    }
+    if (models.length > cap) {
+      const more = el('button', 'tile tile-add');
+      more.appendChild(el('span', 'tile-name', 'Show ' + (models.length - cap) + ' more'));
+      more.addEventListener('click', () => { showAll[k.id] = true; renderModels(); });
+      grid.appendChild(more);
+    }
     if (!models.length) {
-      const add = document.createElement('button');
-      add.className = 'tile tile-add';
-      add.innerHTML = `<span class="tile-icon tile-icon-add">
-          <svg viewBox="0 0 44 44" aria-hidden="true"><path d="M22 14v16M14 22h16"/></svg></span>
-        <span class="tile-name">Add a model by hand</span>
-        <span class="tile-tags"><span class="tag">fallback</span></span>`;
+      const add = el('button', 'tile tile-add');
+      add.innerHTML = '<span class="tile-icon tile-icon-add"><svg viewBox="0 0 44 44"><path d="M22 14v16M14 22h16"/></svg></span>';
+      add.appendChild(el('span', 'tile-name', 'Add a model by hand'));
+      const tg = el('span', 'tile-tags');
+      tg.appendChild(el('span', 'tag', 'fallback'));
+      add.appendChild(tg);
       add.addEventListener('click', () => addManualModel(k.id));
       grid.appendChild(add);
     }
-
-    g.appendChild(grid);
-    wrap.appendChild(g);
+    group.appendChild(grid);
+    frag.appendChild(group);
   });
 
+  wrap.textContent = '';
+  wrap.appendChild(frag);
   $('#modelsEmpty').hidden = total > 0 || state.keys.length > 0;
+}
+
+function safeAttSrc(a) {
+  const u = String(a.dataUrl || '');
+  if (a.kind === 'image' && /^data:image\/(png|jpeg|webp|gif);base64,/.test(u)) return u;
+  if (a.kind === 'audio' && /^(data:audio\/[a-z0-9.+-]+;base64,|blob:)/.test(u)) return u;
+  return '';
+}
+
+function bubble(m) {
+  const cls = m.role === 'user' ? 'msg user' : m.error ? 'msg err' : 'msg bot';
+  const node = el('div', cls);
+  node.dataset.mid = m.id || '';
+
+  if (m.error) {
+    node.appendChild(el('strong', null, 'Could not reach the model.'));
+    node.appendChild(el('div', null, m.text || ''));
+  } else {
+    node.appendChild(el('div', 'msg-text', m.text || ''));
+  }
+  (m.atts || []).forEach(a => {
+    const wrap = el('span', 'att');
+    if (a.kind === 'image') {
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      const src = safeAttSrc(a);
+      if (src) img.src = src;
+      img.alt = a.name || 'image';
+      wrap.appendChild(img);
+    } else if (a.kind === 'audio') {
+      const au = document.createElement('audio');
+      au.controls = true;
+      au.preload = 'none';
+      const src = safeAttSrc(a);
+      if (src) au.src = src;
+      wrap.appendChild(au);
+    } else if (a.kind === 'text') {
+      wrap.appendChild(el('span', 'fileline', (a.name || 'file') + ' \u00b7 ' + (a.text ? a.text.length : 0) + ' chars'));
+    }
+    if (wrap.childNodes.length) node.appendChild(wrap);
+  });
+
+  if (m.status) node.appendChild(el('div', 'msg-status', m.status));
+  if (m.streaming) node.classList.add('caret');
+
+  if (m.role === 'assistant' && !m.streaming && m.text) {
+    node.addEventListener('click', ev => {
+      if (ev.target.closest('a')) return;               // tapping a link opens it, no copy
+      if (window.getSelection && String(window.getSelection()).length) return;
+      navigator.clipboard.writeText(m.text).then(() => toast('Copied'), () => toast('Could not copy'));
+    });
+  }
+  return node;
 }
 
 function renderChat() {
   const box = $('#messages');
   const conv = currentConv();
-  box.innerHTML = '';
+  const atBottom = isAtBottom();
+  box.textContent = '';
   $('#chatEmpty').hidden = !!(conv && conv.messages.length);
+
   if (!conv) {
     $('#tbTitle').textContent = 'Chat';
     $('#tbSub').textContent = '';
@@ -730,43 +1140,27 @@ function renderChat() {
   $('#chatEmptyTitle').textContent = isMedia ? 'Describe what to make' : 'Say something';
   $('#chatEmptyText').textContent = isMedia
     ? 'This model returns a file, not a conversation. A video clip can be several MB of data.'
-    : 'Your messages stay on this device. Tap a reply to copy it.';
+    : 'Messages are stored only on this device. Tap a reply to copy it.';
   $('#input').placeholder = isMedia ? (conv.kind === 'video' ? 'Describe the video' : 'Describe the image') : 'Message';
-  $('#tbTitle').textContent = conv.modelName;
-  const key = keyById(conv.keyId);
-  $('#tbSub').textContent = key ? key.name : '';
-  conv.messages.forEach((m, i) => box.appendChild(bubble(m, i)));
-  scrollChat();
+
+  const frag = document.createDocumentFragment();
+  conv.messages.forEach(m => frag.appendChild(bubble(m)));
+  box.appendChild(frag);
+  if (atBottom) scrollChat();
 }
 
-function bubble(m, idx) {
-  const el = document.createElement('div');
-  el.className = 'msg ' + (m.role === 'user' ? 'user' : m.error ? 'err' : 'bot') + (m.streaming ? ' caret' : '');
-  el.dataset.idx = idx;
-  let html = '';
-  if (m.error) {
-    html = '<strong>Could not reach the model.</strong><br>' + esc(m.text);
-  } else {
-    html = linkify(m.text || '');
-  }
-  (m.atts || []).forEach(a => {
-    if (a.kind === 'image') html += `<span class="att"><img src="${a.dataUrl}" alt="${esc(a.name || 'image')}"></span>`;
-    else if (a.kind === 'audio') html += `<span class="att"><audio controls src="${a.dataUrl}"></audio></span>`;
-    else if (a.kind === 'text') html += `<span class="att"><span class="fileline">${esc(a.name || 'file')} · ${a.text ? a.text.length : 0} chars</span></span>`;
-  });
-  if (m.streaming && !m.text) html += '<span class="spin"></span>';
-  el.innerHTML = html;
-  if (m.role === 'assistant' && !m.streaming && m.text) {
-    el.addEventListener('click', () => {
-      navigator.clipboard.writeText(m.text).then(() => toast('Copied'), () => toast('Could not copy'));
-    });
-  }
-  return el;
+function updateBubble(m) {
+  const old = document.querySelector('.msg[data-mid="' + m.id + '"]');
+  if (!old) { renderChat(); return; }
+  const atBottom = isAtBottom();
+  const fresh = bubble(m);
+  old.replaceWith(fresh);
+  if (atBottom) scrollChat();
 }
 
-function linkify(text) {
-  const safe = esc(text);
-  return safe.replace(/(https?:\/\/[^\s<]+)/g, u => `<a href="${u}" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline">${u}</a>`);
+function isAtBottom() {
+  const sc = $('#chatScroll');
+  return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90;
 }
 
 function scrollChat() {
@@ -774,15 +1168,7 @@ function scrollChat() {
   requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
 }
 
-function updateMsg(idx) {
-  const conv = currentConv();
-  if (!conv) return;
-  const old = $(`.msg[data-idx="${idx}"]`);
-  if (old) old.replaceWith(bubble(conv.messages[idx], idx));
-  scrollChat();
-}
-
-/* ---------------- actions ---------------- */
+/* ---------------- navigation ---------------- */
 
 function setTab(tab) {
   state.tab = tab;
@@ -790,10 +1176,37 @@ function setTab(tab) {
   $$('.tab').forEach(b => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
   $('#backBtn').hidden = true;
   $('#refreshBtn').hidden = tab !== 'models';
-  if (tab === 'keys') { $('#tbTitle').textContent = 'API'; $('#tbSub').textContent = state.keys.length ? state.keys.length + ' keys' : ''; }
+  if (tab === 'keys') { $('#tbTitle').textContent = 'API'; }
   if (tab === 'models') { $('#tbTitle').textContent = 'Models'; $('#tbSub').textContent = ''; renderModels(); }
   if (tab === 'chat') renderChat();
   window.scrollTo(0, 0);
+}
+
+/* ---------------- key sheet ---------------- */
+
+function providerHost(provider) {
+  const b = PROVIDERS[provider] && PROVIDERS[provider].base;
+  return b ? originOf(b).replace(/^https?:\/\//, '') : '';
+}
+
+function updateDestination() {
+  const provider = $('#fProvider').value;
+  const raw = $('#fBase').value.trim() || PROVIDERS[provider].base;
+  const box = $('#destBox');
+  box.textContent = '';
+  let info;
+  try { info = validateBase(raw, provider); }
+  catch (e) {
+    box.className = 'dest bad';
+    box.textContent = e.message;
+    return;
+  }
+  box.className = 'dest' + (info.warnings.length ? ' warn' : '');
+  const line = el('div', 'dest-host');
+  line.appendChild(el('span', 'dest-label', 'Sends your key only to '));
+  line.appendChild(el('strong', null, info.host));
+  box.appendChild(line);
+  info.warnings.forEach(w => box.appendChild(el('div', 'dest-warn', w)));
 }
 
 function openSheet(keyId) {
@@ -805,7 +1218,9 @@ function openSheet(keyId) {
   $('#fBase').value = k ? k.base : PROVIDERS.openai.base;
   $('#fKey').value = k ? k.key : '';
   $('#fKey').type = 'password';
+  $('#revealBtn').textContent = 'show';
   $('#providerHint').textContent = PROVIDERS[$('#fProvider').value].hint;
+  updateDestination();
   $('#sheetBackdrop').hidden = false;
   $('#keySheet').hidden = false;
   setTimeout(() => $('#fName').focus(), 60);
@@ -820,51 +1235,89 @@ function closeSheet() {
 async function saveKey() {
   const name = $('#fName').value.trim();
   const provider = $('#fProvider').value;
-  const base = $('#fBase').value.trim() || PROVIDERS[provider].base;
-  const key = $('#fKey').value.trim();
+  const keyText = $('#fKey').value.trim();
   if (!name) { toast('Give the key a name'); return; }
-  if (!key) { toast('Paste the key'); return; }
+  if (!keyText) { toast('Paste the key'); return; }
+
+  let info;
+  try { info = validateBase($('#fBase').value.trim() || PROVIDERS[provider].base, provider); }
+  catch (e) { toast(e.message, 5000); return; }
+
+  if (info.warnings.length) {
+    const ok = confirm('Check the destination:\n\n' + info.host + '\n\n' + info.warnings.join('\n') + '\n\nSend your key there?');
+    if (!ok) { toast('Not saved'); return; }
+  }
 
   if (editingKeyId) {
     const k = keyById(editingKeyId);
-    Object.assign(k, { name, provider, base, key, status: '' });
+    const originChanged = originOf(k.base) !== info.origin;
+    Object.assign(k, { name, provider, base: info.url, key: keyText, status: '' });
     closeSheet();
-    save(); renderKeys();
+    await save(); renderKeys();
+    if (originChanged) toast('Base changed: earlier conversations stay with the old address', 4200);
     await loadModels(k);
     return;
   }
-  const k = { id: uid(), name, provider, base, key, ts: Date.now(), status: '' };
+  const k = { id: uid(), name, provider, base: info.url, key: keyText, ts: Date.now(), status: '' };
   state.keys.push(k);
-  save(); renderKeys(); closeSheet();
+  await save(); renderKeys(); closeSheet();
   setTab('models');
   await loadModels(k);
 }
 
-function deleteKey(id) {
+async function deleteKey(id) {
   const k = keyById(id);
   if (!k) return;
-  if (!confirm('Delete "' + k.name + '" and its conversations?')) return;
+  if (!confirm('Delete "' + k.name + '" and its conversations? This cannot be undone.')) return;
   state.keys = state.keys.filter(x => x.id !== id);
   delete state.models[id];
   Object.keys(state.chats).forEach(cid => { if (state.chats[cid].keyId === id) delete state.chats[cid]; });
   if (state.active && state.active.keyId === id) state.active = null;
-  save(); renderKeys(); renderModels(); renderChat();
+  if (state.mediaJob && state.mediaJob.keyId === id) state.mediaJob = null;
+  await save(); renderKeys(); renderModels(); renderChat();
+}
+
+function addManualModel(keyId) {
+  const id = prompt('Model id from the provider (add :image or :video at the end to tag it)');
+  if (!id || !id.trim()) return;
+  let name = id.trim(), kind = '';
+  const m = name.match(/^(.*):(chat|image|video|audio)$/i);
+  if (m) { name = m[1]; kind = m[2].toLowerCase(); }
+  if (name.length > 200) { toast('That id is too long'); return; }
+  const entry = state.models[keyId] || (state.models[keyId] = { ts: Date.now(), list: [] });
+  if (entry.list.some(x => x.id === name)) { toast('That model is already there'); return; }
+  entry.list.push({ id: name, name, kind: safeKind(kind || guessKind(name)) });
+  const k = keyById(keyId);
+  if (k) { k.status = 'live'; k.count = entry.list.length; }
+  save(); renderKeys(); renderModels();
 }
 
 function openChat(keyId, model) {
-  const cid = convId(keyId, model.id);
-  if (!state.chats[cid]) {
-    state.chats[cid] = { keyId, modelId: model.id, modelName: model.name, kind: model.kind, messages: [], ts: Date.now() };
+  const key = keyById(keyId);
+  if (!key) return;
+  const convId = convIdFor(key, model.id);
+  if (!state.chats[convId]) {
+    state.chats[convId] = {
+      keyId, modelId: model.id, modelName: model.name, kind: safeKind(model.kind),
+      origin: originOf(key.base), provider: key.provider, messages: [], ts: Date.now()
+    };
   }
-  state.active = { keyId, modelId: model.id };
+  state.active = { keyId, convId, modelId: model.id };
   save();
   setTab('chat');
   $('#backBtn').hidden = false;
   $('#tbTitle').textContent = model.name;
-  const key = keyById(keyId);
-  $('#tbSub').textContent = key ? key.name : '';
+  $('#tbSub').textContent = key.name;
   renderChat();
   $('#input').focus();
+}
+
+/* ---------------- send ---------------- */
+
+function implFor(key, conv) {
+  const kind = conv.kind || 'chat';
+  if ((kind === 'video' || kind === 'image') && ['wavespeed', 'runware', 'gemini', 'byteplus'].includes(key.provider)) return chatTask;
+  return PROVIDERS[key.provider].chat;
 }
 
 async function send() {
@@ -877,97 +1330,98 @@ async function send() {
 
   const key = keyById(conv.keyId);
   if (!key) { toast('That key was deleted'); return; }
+  if (originOf(key.base) !== conv.origin) {
+    toast('This key now points somewhere else, so this conversation stays with the old address. Open the model again to start a new one.', 6000);
+    return;
+  }
 
-  const msg = { role: 'user', text, atts: pendingAtts.slice(), ts: Date.now() };
-  conv.messages.push(msg);
+  const userMsg = { id: uid(), role: 'user', text, atts: pendingAtts.slice(), ts: Date.now() };
+  conv.messages.push(userMsg);
   const history = conv.messages.map(m => ({ role: m.role, text: m.text, atts: m.atts }));
-  pendingAtts = [];
-  input.value = '';
-  autoGrow(input);
-  renderAttachStrip();
-  save();
-  renderChat();
-
-  const reply = { role: 'assistant', text: '', ts: Date.now(), streaming: true };
+  const reply = { id: uid(), role: 'assistant', text: '', status: '', ts: Date.now(), streaming: true };
   conv.messages.push(reply);
-  const idx = conv.messages.length - 1;
+  pendingAtts = [];
+  renderAttachStrip();
   renderChat();
+  await save();
 
   controller = new AbortController();
+  const signal = controller.signal;
   $('#sendBtn').hidden = true;
   $('#stopBtn').hidden = false;
 
+  let firstByte = false;
+  let dirty = false;
+  const flush = () => {
+    if (!dirty) return;
+    dirty = false;
+    updateBubble(reply);
+  };
+  const persistTimer = setInterval(() => { if (dirty) { dirty = false; save(); updateBubble(reply); } }, 700);
+
   const onDelta = d => {
+    if (!firstByte) { firstByte = true; input.value = ''; autoGrow(input); reply.status = ''; }
     reply.text += d;
-    reply.streaming = true;
-    const el = $(`.msg[data-idx="${idx}"]`);
-    if (el) { el.innerHTML = linkify(reply.text); el.classList.add('caret'); scrollChat(); }
+    dirty = true;
+    const node = document.querySelector('.msg[data-mid="' + reply.id + '"]');
+    if (node) {
+      const t = node.querySelector('.msg-text');
+      if (t) t.textContent = reply.text; else updateBubble(reply);
+      if (isAtBottom()) scrollChat();
+    } else updateBubble(reply);
   };
-  const onStatus = s => {
-    reply.text = s;
-    const el = $(`.msg[data-idx="${idx}"]`);
-    if (el) el.innerHTML = '<span class="spin"></span> ' + esc(s);
-  };
+  const onStatus = s => { reply.status = s; updateBubble(reply); };
 
   try {
     const impl = implFor(key, conv);
-    await impl(key, conv.modelId, history, onDelta, controller.signal, onStatus, conv.kind);
+    await impl(key, conv.modelId, history, onDelta, signal, onStatus, conv.kind);
     reply.streaming = false;
-    if (!reply.text) reply.text = '(empty reply)';
+    reply.status = '';
+    if (!reply.text) {
+      reply.error = true;
+      reply.text = 'The provider finished without sending any text. That usually means the model id is not available to this key, or the provider wants a different request shape.';
+    }
   } catch (e) {
     reply.streaming = false;
+    reply.status = '';
     if (e.name === 'AbortError') {
-      if (!reply.text) reply.text = '(stopped)';
+      if (!reply.text) { reply.text = '(stopped)'; }
     } else {
       reply.error = true;
-      reply.text = (e.message || String(e)) + '\n\nNothing was resent. Check the key, the base URL, or the model id.';
+      reply.text = (e.message || String(e)) + '\n\nNothing was resent automatically.';
+      if (!firstByte) { input.value = text; autoGrow(input); }
     }
   }
+  clearInterval(persistTimer);
   controller = null;
   $('#sendBtn').hidden = false;
   $('#stopBtn').hidden = true;
   conv.ts = Date.now();
-  if (conv.messages.length > MAX_MSGS) conv.messages.splice(0, conv.messages.length - MAX_MSGS);
-  save();
-  updateMsg(idx);
+  await saveNow();
+  updateBubble(reply);
 }
 
 function stop() { if (controller) controller.abort(); }
-
-function implFor(key, conv) {
-  const kind = conv.kind || 'chat';
-  if (kind === 'video' || kind === 'image') {
-    if (['wavespeed', 'runware', 'gemini', 'byteplus'].includes(key.provider)) return chatTask;
-  }
-  return PROVIDERS[key.provider].chat;
-}
-
-function addManualModel(keyId) {
-  const id = prompt('Model id from the provider (add :image or :video at the end to tag it)');
-  if (!id || !id.trim()) return;
-  let name = id.trim(), kind = '';
-  const m = name.match(/^(.*):(chat|image|video)$/i);
-  if (m) { name = m[1]; kind = m[2].toLowerCase(); }
-  const entry = state.models[keyId] || (state.models[keyId] = { ts: Date.now(), list: [] });
-  if (entry.list.some(x => x.id === name)) { toast('That model is already there'); return; }
-  entry.list.push({ id: name, name, kind: kind || guessKind(name) });
-  const k = keyById(keyId);
-  if (k) { k.status = 'live'; k.count = entry.list.length; }
-  save(); renderKeys(); renderModels();
-}
 
 /* ---------------- attachments ---------------- */
 
 function renderAttachStrip() {
   const strip = $('#attachStrip');
-  strip.innerHTML = '';
+  strip.textContent = '';
   strip.hidden = pendingAtts.length === 0;
   pendingAtts.forEach((a, i) => {
-    const chip = document.createElement('span');
-    chip.className = 'chip';
-    chip.innerHTML = (a.kind === 'image' ? `<img src="${a.dataUrl}" alt="">` : '') +
-      `<span>${esc(a.name || a.kind)}</span><button aria-label="Remove">×</button>`;
-    chip.querySelector('button').addEventListener('click', () => { pendingAtts.splice(i, 1); renderAttachStrip(); });
+    const chip = el('span', 'chip');
+    if (a.kind === 'image' && safeAttSrc(a)) {
+      const img = document.createElement('img');
+      img.src = safeAttSrc(a);
+      img.alt = '';
+      chip.appendChild(img);
+    }
+    chip.appendChild(el('span', null, a.name || a.kind));
+    const x = el('button', null, '\u00d7');
+    x.setAttribute('aria-label', 'Remove');
+    x.addEventListener('click', () => { pendingAtts.splice(i, 1); renderAttachStrip(); });
+    chip.appendChild(x);
     strip.appendChild(chip);
   });
 }
@@ -977,7 +1431,7 @@ function downscale(file) {
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.onload = () => {
-      const scale = Math.min(1, IMG_MAX / Math.max(img.width, img.height));
+      const scale = Math.min(1, 900 / Math.max(img.width, img.height));
       const c = document.createElement('canvas');
       c.width = Math.round(img.width * scale);
       c.height = Math.round(img.height * scale);
@@ -993,15 +1447,16 @@ function downscale(file) {
 
 async function handleFile(file) {
   if (!file) return;
+  if (file.size > 8 * 1024 * 1024) { toast('That file is over 8 MB'); return; }
   if (file.type.startsWith('image/')) {
     const small = await downscale(file);
     if (!small) { toast('Could not read that image'); return; }
-    pendingAtts.push({ kind: 'image', name: file.name, mime: small.mime, dataUrl: small.dataUrl, b64: small.b64 });
+    pendingAtts.push({ kind: 'image', name: file.name.slice(0, 80), mime: small.mime, dataUrl: small.dataUrl, b64: small.b64 });
     renderAttachStrip();
     return;
   }
   const text = await file.text();
-  pendingAtts.push({ kind: 'text', name: file.name, text: text.slice(0, 20000) });
+  pendingAtts.push({ kind: 'text', name: file.name.slice(0, 80), text: text.slice(0, 20000) });
   renderAttachStrip();
   if (text.length > 20000) toast('File trimmed to 20,000 characters');
 }
@@ -1017,6 +1472,7 @@ async function startRec() {
     recorder.onstop = async () => {
       stream.getTracks().forEach(t => t.stop());
       const blob = new Blob(recChunks, { type: recorder.mimeType || 'audio/webm' });
+      if (blob.size > 6 * 1024 * 1024) { toast('That recording is too large'); return; }
       const dataUrl = await blobToDataUrl(blob);
       pendingAtts.push({ kind: 'audio', name: 'voice note', mime: blob.type, dataUrl, b64: dataUrl.split(',')[1] });
       renderAttachStrip();
@@ -1047,7 +1503,7 @@ function cancelRec() {
   clearInterval(recTimer);
   recorder.onstop = null;
   if (recorder.state !== 'inactive') recorder.stop();
-  recorder.stream && recorder.stream.getTracks().forEach(t => t.stop());
+  if (recorder.stream) recorder.stream.getTracks().forEach(t => t.stop());
   recorder = null;
   $('#recStrip').hidden = true;
   $('#micBtn').classList.remove('rec');
@@ -1061,25 +1517,196 @@ function blobToDataUrl(blob) {
   });
 }
 
-function autoGrow(el) {
-  el.style.height = 'auto';
-  el.style.height = Math.min(el.scrollHeight, 132) + 'px';
+function autoGrow(elm) {
+  elm.style.height = 'auto';
+  elm.style.height = Math.min(elm.scrollHeight, 132) + 'px';
 }
 
-/* ---------------- wiring ---------------- */
+/* ---------------- lock ---------------- */
+
+let lockMode = 'unlock';
+
+function showLock(mode, message) {
+  lockMode = mode;
+  locked = true;
+  $('#lockScreen').hidden = false;
+  $('#appShell').hidden = true;
+  $('#lockTitle').textContent = mode === 'create' ? 'Set a passphrase' : 'Unlock';
+  $('#lockText').textContent = mode === 'create'
+    ? 'Your keys are encrypted on this device with a passphrase you choose. There is no recovery: if you forget it, you paste your keys in again.'
+    : 'Enter your passphrase to open your keys.';
+  $('#lockConfirm').hidden = mode !== 'create';
+  $('#lockPass').value = '';
+  $('#lockConfirm').value = '';
+  $('#lockError').textContent = message || '';
+  $('#lockBtn').textContent = mode === 'create' ? 'Create and open' : 'Unlock';
+  setTimeout(() => $('#lockPass').focus(), 80);
+}
+
+function hideLock() {
+  locked = false;
+  $('#lockScreen').hidden = true;
+  $('#appShell').hidden = false;
+  bumpIdle();
+}
+
+async function doLockAction() {
+  const pass = $('#lockPass').value;
+  const confirmText = $('#lockConfirm').value;
+  $('#lockError').textContent = '';
+  if (pass.length < 8) { $('#lockError').textContent = 'Use at least 8 characters.'; return; }
+  if (lockMode === 'create') {
+    if (pass !== confirmText) { $('#lockError').textContent = 'The two passphrases do not match.'; return; }
+    try {
+      const made = await newVaultKeys(pass);
+      vault = made.vault; dataKey = made.key; dataKeyRaw = made.raw; activePass = pass;
+      const legacy = readLegacy();
+      state = legacy || { v: SCHEMA, keys: [], models: {}, chats: {}, active: null, tab: 'keys' };
+      validateState(state);
+      await saveNow();
+      if (legacy) { try { localStorage.removeItem(LS_LEGACY); } catch (e) {} }
+      hideLock();
+      start();
+      if (legacy) toast('Moved your saved keys into the encrypted store');
+    } catch (e) {
+      $('#lockError').textContent = 'Could not create the store: ' + (e.message || e);
+    }
+    return;
+  }
+  try {
+    const rec = await idbGet(DB_KEY);
+    if (!rec) { showLock('create'); return; }
+    let opened;
+    try {
+      opened = await decryptState(rec, pass);
+    } catch (e) {
+      $('#lockError').textContent = 'That passphrase does not open this store.';
+      return;
+    }
+    dataKey = opened.key; dataKeyRaw = opened.raw; vault = opened.vault; activePass = pass;
+    try {
+      state = validateState(opened.data);
+    } catch (e) {
+      await quarantine(rec);
+      state = { v: SCHEMA, keys: [], models: {}, chats: {}, active: null, tab: 'keys' };
+      toast('The stored data could not be read. It was kept aside and the app started empty.', 6000);
+    }
+    hideLock();
+    start();
+  } catch (e) {
+    $('#lockError').textContent = 'Could not open the store: ' + (e.message || e);
+  }
+}
+
+function readLegacy() {
+  try {
+    const raw = localStorage.getItem(LS_LEGACY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || !Array.isArray(obj.keys) || !obj.keys.length) return null;
+    return obj;
+  } catch (e) { return null; }
+}
+
+async function quarantine(rec) {
+  try { await idbSet(DB_KEY + '-quarantine-' + Date.now(), rec); } catch (e) {}
+}
+
+async function changePassphrase() {
+  const next = prompt('New passphrase for this device (at least 8 characters)');
+  if (!next) return;
+  if (next.length < 8) { toast('Use at least 8 characters'); return; }
+  if (next !== prompt('Type it again')) { toast('The two do not match'); return; }
+  try {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const kek = await deriveKek(next, salt, KDF_ITER);
+    const kekIv = crypto.getRandomValues(new Uint8Array(12));
+    const wrappedKey = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: kekIv }, kek, dataKeyRaw);
+    vault = { salt, iterations: KDF_ITER, kekIv, wrappedKey };
+    activePass = next;
+    await saveNow();
+    toast('Passphrase changed');
+  } catch (e) { toast('Could not change it: ' + (e.message || e)); }
+}
+
+function lockNow() {
+  locked = true;
+  dataKey = null;
+  if (dataKeyRaw) dataKeyRaw.fill(0);
+  dataKeyRaw = null;
+  activePass = null;
+  controller = null;
+  state = { v: SCHEMA, keys: [], models: {}, chats: {}, active: null, tab: 'keys' };
+  if (recorder) cancelRec();
+  $('#messages').textContent = '';
+  $('#modelGroups').textContent = '';
+  $('#keyList').textContent = '';
+  showLock('unlock');
+}
+
+function bumpIdle() {
+  clearTimeout(idleTimer);
+  if (locked) return;
+  idleTimer = setTimeout(() => { lockNow(); }, IDLE_LOCK_MS);
+}
+
+function wireLockTimers() {
+  ['pointerdown', 'keydown', 'focus'].forEach(ev => window.addEventListener(ev, bumpIdle, { passive: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+    else if (hiddenAt && Date.now() - hiddenAt > HIDDEN_LOCK_MS) lockNow();
+  });
+}
+
+/* ---------------- storage helpers ---------------- */
+
+function storageReport() {
+  const ids = Object.keys(state.chats);
+  let bytes = 0;
+  try { bytes = new Blob([JSON.stringify(state)]).size; } catch (e) {}
+  return { chats: ids.length, keys: state.keys.length, bytes };
+}
+
+function pruneOldestChats(howMany) {
+  const ids = Object.keys(state.chats)
+    .filter(id => !state.active || id !== state.active.convId)
+    .sort((a, b) => (state.chats[a].ts || 0) - (state.chats[b].ts || 0));
+  const remove = ids.slice(0, howMany);
+  remove.forEach(id => delete state.chats[id]);
+  return remove.length;
+}
+
+async function manageStorage() {
+  const r = storageReport();
+  const answer = prompt('Stored on this device: ' + r.keys + ' keys, ' + r.chats + ' conversations, about ' +
+    Math.round(r.bytes / 1024) + ' KB.\n\nType a number of the oldest conversations to delete, or leave empty to cancel.');
+  if (!answer) return;
+  const n = parseInt(answer, 10);
+  if (!n || n < 1) return;
+  const removed = pruneOldestChats(n);
+  await saveNow();
+  renderChat();
+  toast('Deleted ' + removed + ' old conversation' + (removed === 1 ? '' : 's'));
+}
+
+/* ---------------- wiring and boot ---------------- */
 
 function wire() {
   const sel = $('#fProvider');
-  Object.entries(PROVIDERS).forEach(([id, p]) => {
-    const o = document.createElement('option');
-    o.value = id; o.textContent = p.label;
-    sel.appendChild(o);
-  });
+  if (!sel.options.length) {
+    Object.entries(PROVIDERS).forEach(([id, p]) => {
+      const o = document.createElement('option');
+      o.value = id; o.textContent = p.label;
+      sel.appendChild(o);
+    });
+  }
   sel.addEventListener('change', () => {
     const p = PROVIDERS[sel.value];
     $('#fBase').value = p.base;
     $('#providerHint').textContent = p.hint;
+    updateDestination();
   });
+  ['#fBase', '#fName'].forEach(s => $(s).addEventListener('input', updateDestination));
 
   $$('.tab').forEach(b => b.addEventListener('click', () => setTab(b.dataset.tab)));
   $('#addKeyBtn').addEventListener('click', () => openSheet(null));
@@ -1094,11 +1721,14 @@ function wire() {
   $('#refreshBtn').addEventListener('click', async () => {
     if (!state.keys.length) { toast('Add a key first'); return; }
     toast('Refreshing ' + state.keys.length + ' keys');
-    await Promise.all(state.keys.map(k => loadModels(k, true)));
+    for (const k of state.keys) await loadModels(k, true);
     toast('Models refreshed');
   });
-  $('#modelSearch').addEventListener('input', renderModels);
-  $('#backBtn').addEventListener('click', () => { setTab('models'); });
+  $('#modelSearch').addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => scheduleRender(renderModels), 160);
+  });
+  $('#backBtn').addEventListener('click', () => setTab('models'));
   $('#sendBtn').addEventListener('click', send);
   $('#stopBtn').addEventListener('click', stop);
   $('#attachBtn').addEventListener('click', () => $('#filePicker').click());
@@ -1106,30 +1736,60 @@ function wire() {
   $('#micBtn').addEventListener('click', () => { recorder ? stopRec() : startRec(); });
   $('#recStop').addEventListener('click', stopRec);
   $('#recCancel').addEventListener('click', cancelRec);
+  $('#manageStorage').addEventListener('click', manageStorage);
+  $('#lockBtn').addEventListener('click', doLockAction);
+  $('#lockPass').addEventListener('keydown', e => { if (e.key === 'Enter') doLockAction(); });
+  $('#lockConfirm').addEventListener('keydown', e => { if (e.key === 'Enter') doLockAction(); });
+  $('#lockBtn2').addEventListener('click', () => {
+    if (!confirm('Lock now? You will need your passphrase to get back in.')) return;
+    lockNow();
+  });
   const input = $('#input');
   input.addEventListener('input', () => autoGrow(input));
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 620) { e.preventDefault(); send(); }
   });
-  window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window._bip = e; });
 }
 
-function boot() {
-  load();
-  wire();
+function start() {
   setTab(state.tab || 'keys');
   renderKeys();
   renderModels();
   renderChat();
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
-  }
-  // refresh stale model lists quietly on open
   const stale = state.keys.filter(k => {
     const m = state.models[k.id];
     return !m || !m.ts || Date.now() - m.ts > 12 * 3600 * 1000;
   });
   stale.forEach(k => loadModels(k, true));
+  if (state.mediaJob) {
+    const conv = state.chats[state.mediaJob.convId];
+    if (conv) {
+      const last = conv.messages[conv.messages.length - 1];
+      if (last && last.role === 'assistant' && last.streaming) {
+        state.active = { keyId: conv.keyId, convId: state.mediaJob.convId, modelId: conv.modelId };
+        setTab('chat');
+        resumeJob(conv, last).catch(e => { last.streaming = false; last.error = true; last.text = e.message || String(e); renderChat(); });
+      }
+    } else {
+      state.mediaJob = null;
+    }
+  }
+}
+
+async function boot() {
+  wire();
+  wireLockTimers();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  let rec = null;
+  try { rec = await idbGet(DB_KEY); } catch (e) { /* IDB blocked */ }
+  if (!rec) {
+    const legacy = readLegacy();
+    showLock('create', legacy ? 'Your saved keys were found in plain storage. Set a passphrase and they move into the encrypted store.' : '');
+  } else {
+    showLock('unlock');
+  }
 }
 
 document.addEventListener('DOMContentLoaded', boot);
